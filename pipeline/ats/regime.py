@@ -247,6 +247,21 @@ def _recession_trigger(session) -> dict:
     return out
 
 
+def allocation_state(raw: list, smoothed: list, signal: str) -> dict:
+    """비중에 쓰는 국면(백테스트와 동일한 확정 국면)과, 최신 신호가 확정까지 온 정도.
+
+    raw·smoothed = 완결된 월의 원판정/확정 국면, signal = 최신 가용 데이터의 판정."""
+    alloc = (smoothed[-1] if smoothed else None) or "transition"
+    run = 0
+    for r in reversed(raw):
+        if r != signal:
+            break
+        run += 1
+    return {"alloc_regime": alloc, "alloc_regime_kr": KOR.get(alloc, alloc),
+            "pending": signal != alloc, "signal_months": run,
+            "confirm_months": 2 if signal == "recession" else 3}
+
+
 def current_regime() -> dict:
     """최신 국면 + 근거 + 침체 트리거. 판정/신뢰도는 explain_current(최신 가용 데이터) 기준으로 통일."""
     ex = explain_current()
@@ -262,6 +277,8 @@ def current_regime() -> dict:
         "regime_kr": ex["regime_kr"],
         "confidence": ex["confidence"],
         "provisional": bool(last["provisional"]) if last is not None else True,
+        # 권고 비중은 raw 판정이 아니라 백테스트가 쓰는 확정 국면(regime_s)을 따른다
+        **allocation_state(list(hist["regime"]), list(hist["regime_s"]), ex["regime"]),
         "scores": ex["di"],  # {leading, coincident, lagging}
         "recession_trigger": trig,
     }

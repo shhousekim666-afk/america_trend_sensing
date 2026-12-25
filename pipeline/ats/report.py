@@ -1,8 +1,10 @@
 """결과 시각화 — 탭형 자체 완결형 HTML 대시보드 (DB만 읽음).
 
-탭1 대시보드: 현재 국면 + 3축 DI + 국면 히트맵 + TE 현재값 + 추천
+탭1 대시보드: 현재 국면 + 3축 DI + 국면 히트맵 + TE 현재값 + 권고 비중
 탭2 지표:    선행/동행/후행 전 지표 차트 + 현재값 + 의미 설명
-탭3 설명:    국면 센싱 원리 + 4국면별 의미·투자 + 영상 슬라이드 이미지
+탭3 검증:    발표시점 기준 성과 + 실행 가이드 + 백테스트
+탭4 참고:    섹터·종목(권고 비중과 무관)
+탭5 설명:    국면 센싱 원리 + 4국면별 의미·투자 + 영상 슬라이드 이미지
 """
 
 import base64
@@ -137,7 +139,7 @@ def _gather():
                 "te_b64": _b64(CHART_DIR / f"{iid}.png"),  # TE 원본 차트
             })
 
-        pb = uni["regime_playbook"].get(reg.get("regime", ""), {})
+        pb = uni["regime_playbook"].get(reg.get("alloc_regime", ""), {})
         sec_mom = {}
         for sym in pb.get("sector_etfs", []):
             closes = [r[0] for r in s.execute(
@@ -153,8 +155,6 @@ def _gather():
         rec_by[r.layer].append({"symbol": r.symbol, "rank": r.rank, "rationale": r.rationale})
 
     # 개별종목 상세 = 추천(ticker) + 구성종목(종목명/세부업종) 조인 + 국면별 한줄설명
-    regime_kr = reg.get("regime_kr", "")
-    factor_txt = uni["regime_playbook"].get(reg.get("regime", ""), {}).get("stock_factor", "")
     with SessionLocal() as s2:
         cons = {c.symbol: c for c in s2.execute(select(SP500Constituent)).scalars().all()}
     stocks_detail = []
@@ -166,13 +166,11 @@ def _gather():
         detail = r["rationale"].split("] ", 1)[-1] if "] " in r["rationale"] else r["rationale"]
         name = c.name if c else r["rationale"].split(" [", 1)[0]
         sub = c.sub_industry if c else ""
-        desc = f"{regime_kr} 국면 유리 업종({gkr})의 {factor_txt} 상위 종목. {sub}."
         rsi_m = re.search(r"RSI\s([\d.]+)", detail)
         rsi_val = float(rsi_m.group(1)) if rsi_m else None
         metric = re.sub(r"\s·\sRSI\s[\d.]+", "", detail)  # RSI는 전용 컬럼으로 분리
         stocks_detail.append({"rank": r["rank"], "symbol": sym, "name": name,
-                              "gics_kr": gkr, "sub": sub, "metric": metric, "rsi": rsi_val,
-                              "desc": desc})
+                              "gics_kr": gkr, "sub": sub, "metric": metric, "rsi": rsi_val})
     te_list, seen = [], set()
     for t in te:
         if t.indicator_id in seen:
@@ -224,142 +222,78 @@ def _heatmap(timeline, provisional=None):
     return f"<div class='tbl-wrap'><table class='heat'>{head}{body}</table></div>"
 
 
-_TECH_GKR = {"정보기술"}                 # 테크 섹터(오프셋 대상)
-_FINTECH = {"XYZ", "PYPL", "SQ"}         # 금융 라벨이나 실질 테크(실효 노출에 합산)
-_TECH_W = {"QQQ": 0.50, "SPY": 0.30, "IWM": 0.10, "EEM": 0.22, "EFA": 0.09}  # 각 ETF 근사 테크 비중
-
-
-def _portfolio(uni, regime, sectors, stocks_detail,
-               sat_frac=0.25, sat_top=6, sat_sector_cap=2, nostock_max=2):
-    """코어-새틀라이트 통합 바스켓(표시용). 백테스트가 읽는 regime_index_basket(코어)은
-    안 건드림. 주식의 sat_frac 만큼을 미국 광의에서 떼어 새틀라이트로 — 단,
-    **테크 새틀라이트는 QQQ에서 우선 차출**(오프셋)해 은폐된 테크 이중계상 방지.
-    섹터 슬리브 3가지 판정: ①주식만(비과열 2개+) ②주식+ETF(단일/전부과열 완충) ③ETF만.
-    **극단 과열(RSI>75 또는 6M>100%)은 제외**, 섹터당 최대 sat_sector_cap·총 sat_top개."""
+def _portfolio(uni, regime):
+    """권고 바스켓 = 백테스트가 읽는 regime_index_basket 그대로. 여기서 비중을 바꾸지 않는다."""
     basket = uni.get("regime_index_basket", {}).get(regime, {})
     if not basket:
         return "<p class='cap'>바스켓 데이터 없음</p>"
-    safe_set = set(uni.get("safe_assets", []))
-    idx_name = uni.get("index_etfs", {})
-    gkr_to_etf = {GICS_KR.get(g, g): etf for g, etf in uni.get("gics_to_etf", {}).items()}
-    etf_to_gkr = {etf: GICS_KR.get(g, g) for g, etf in uni.get("gics_to_etf", {}).items()}
-    equity = {s: w for s, w in basket.items() if s not in safe_set}
-    safe = {s: w for s, w in basket.items() if s in safe_set}
-    equity_total = sum(equity.values())
-    broad_avail = equity.get("QQQ", 0) + equity.get("SPY", 0)
-    sat_total = min(round(equity_total * sat_frac), broad_avail)
-
-    def _mom6(st):
-        m = re.search(r"6M\s([\-\d.]+)%", st.get("metric", ""))
-        return float(m.group(1)) if m else None
-
-    def _extreme(st):  # 극단 과열 = 추격 매수 위험 → 새틀라이트 제외(분석표엔 그대로 표시)
-        r, m6 = st.get("rsi"), _mom6(st)
-        return (r is not None and r > 75) or (m6 is not None and m6 > 100)
-
-    core_eq = dict(equity)
-    # 팩터 상위 종목 → 극단과열 제외 + 섹터당 cap + 총 sat_top개
-    by_sec, order, picked = {}, [], 0
-    for st in stocks_detail:
-        if picked >= sat_top:
-            break
-        if _extreme(st):
-            continue
-        gk = st["gics_kr"]
-        if len(by_sec.get(gk, [])) >= sat_sector_cap:
-            continue
-        if gk not in by_sec:
-            by_sec[gk] = []; order.append(gk)
-        by_sec[gk].append(st); picked += 1
-    stock_gkr = set(by_sec)
-    fav_nostock = [s for s in sectors if (s.get("mom") or -999) > 0
-                   and etf_to_gkr.get(s["symbol"], "") not in stock_gkr][:nostock_max]
-
-    units = picked + len(fav_nostock)
-    sleeves = []  # (etf, 섹터한글, case, [(sym, w, is_etf)], gw, is_tech)
-    if units > 0 and sat_total > 0 and broad_avail > 0:
-        uw = sat_total / units
-        for gk in order:
-            sts = by_sec[gk]
-            etf = gkr_to_etf.get(gk, "")
-            gw = round(len(sts) * uw, 1)
-            n = len(sts)
-            hot = ["과열" in st["metric"] for st in sts]
-            if n == 1:
-                case, etf_share = 2, (0.5 if hot[0] else 0.4)
-            elif all(hot):
-                case, etf_share = 2, 0.4
-            else:
-                case, etf_share = 1, 0.0
-            etf_w = round(gw * etf_share, 1)
-            stk_pool = round(gw - etf_w, 1)
-            rows, base = [], round(stk_pool / n, 1)
-            for i, st in enumerate(sts):
-                w = round(stk_pool - base * (n - 1), 1) if i == n - 1 else base
-                rows.append((st["symbol"], w, False))
-            if etf_w > 0 and etf:
-                rows.append((etf, etf_w, True))
-            sleeves.append((etf, gk, case, rows, gw, gk in _TECH_GKR))
-        for s in fav_nostock:
-            etf = s["symbol"]; gk = etf_to_gkr.get(etf, s.get("name", etf))
-            sleeves.append((etf, gk, 3, [(etf, round(uw, 1), True)], round(uw, 1), gk in _TECH_GKR))
-
-        # 오프셋: 새틀라이트 전액을 QQQ(테크 최다 보유)에서 우선 차출 → 은폐 테크집중 완화.
-        # (테크 새틀라이트는 QQQ와 스왑=중립, 비테크 새틀라이트는 QQQ를 팔아 테크 순감소)
-        amount = round(sat_total, 1)
-        for sym in ("QQQ", "SPY", "IWM"):
-            if amount <= 0:
-                break
-            take = min(core_eq.get(sym, 0), amount)
-            core_eq[sym] = round(core_eq.get(sym, 0) - take, 1)
-            amount = round(amount - take, 1)
-
-    # 실효 테크 노출(은폐 방지): 코어 근사 + 새틀라이트 테크/핀테크 종목
-    eff_tech = sum(w * _TECH_W.get(s, 0) for s, w in core_eq.items())
-    for etf, gk, case, rows, gw, is_t in sleeves:
-        for sym, w, is_etf in rows:
-            if is_t or sym in _FINTECH or (is_etf and etf_to_gkr.get(sym) in _TECH_GKR):
-                eff_tech += w
-    eff_tech = round(eff_tech, 1)
-
-    def _kind(is_stock):  # 주식/ETF 종류 배지
-        return ('<span class="kind stk">주식</span>' if is_stock
-                else '<span class="kind etf">ETF</span>')
-
-    def _row(sym, name, wt, extra=""):  # 코어·안전자산 = 전부 ETF
-        return (f"<tr><td class='sym'>{sym} {_kind(False)}</td>"
-                f"<td>{idx_name.get(sym,'') or name}{extra}</td>"
-                f"<td class='wt'>{wt:g}%</td></tr>")
-
-    CASE_LBL = {1: "주식만 · 분산됨", 2: "주식+ETF · 단일/과열 완충", 3: "ETF만 · 적합 종목 없음"}
-    CASE_COL = {1: "#22c55e", 2: "#fbbf24", 3: "#9ca3af"}
+    safe = set(uni.get("safe_assets", []))
+    names = uni.get("index_etfs", {})
     html = ["<table class='pf'>"]
-    html.append("<tr><th colspan='3' class='grp core'>코어 · 검증된 광의 베타 (백테스트 대상)</th></tr>")
-    for sym, wt in sorted(core_eq.items(), key=lambda x: -x[1]):
-        if wt >= 0.5:
-            html.append(_row(sym, idx_name.get(sym, ""), wt))
-    if sleeves:
-        html.append("<tr><th colspan='3' class='grp sat'>⚠ 새틀라이트 · 미검증 · 참고용 (실행 신호 아님)</th></tr>")
-        for etf, gk, case, rows, gw, is_t in sleeves:
-            tag = (f" <span class='ctag' style='color:{CASE_COL[case]};border-color:{CASE_COL[case]}55'>"
-                   f"{CASE_LBL[case]}</span>")
-            html.append(f"<tr><td class='sym'>{gk}</td><td>주도 섹터{tag}</td>"
-                        f"<td class='wt'>{gw:g}%</td></tr>")
-            for sym, w, is_etf in rows:
-                lab = f"↳ {gk} ETF(분산)" if is_etf else f"↳ {gk} 팩터 상위"
-                html.append(f"<tr><td class='sym stk'>{sym} {_kind(not is_etf)}</td>"
-                            f"<td class='sub'>{lab}</td><td class='wt stk'>{w:g}%</td></tr>")
-    if safe:
-        html.append("<tr><th colspan='3' class='grp safe'>안전자산</th></tr>")
-        for sym, wt in sorted(safe.items(), key=lambda x: -x[1]):
-            html.append(_row(sym, idx_name.get(sym, ""), wt))
+    for title, cls, in_group in (("주식 ETF", "core", lambda s: s not in safe),
+                                 ("안전자산", "safe", lambda s: s in safe)):
+        rows = sorted(((s, w) for s, w in basket.items() if in_group(s)), key=lambda x: -x[1])
+        if rows:
+            html.append(f"<tr><th colspan='3' class='grp {cls}'>{title}</th></tr>")
+            html += [f"<tr><td class='sym'>{s}</td><td>{names.get(s, '')}</td>"
+                     f"<td class='wt'>{w:g}%</td></tr>" for s, w in rows]
     html.append("</table>")
-    tc = "#ef4444" if eff_tech >= 38 else ("#fbbf24" if eff_tech >= 33 else "#9ca3af")
-    html.append(f"<p class='cap' style='margin-top:6px'>실효 테크/성장복합 노출(추정) "
-                f"<b style='color:{tc}'>≈{eff_tech:g}%</b> <span class='sub'>(시장 SPY ~30% 대비 · "
-                f"QQQ+새틀라이트 테크+핀테크 합산, 오프셋 반영). 극단 과열(RSI&gt;75·6M&gt;100%) 종목은 "
-                f"새틀라이트에서 제외됨.</span></p>")
     return "".join(html)
+
+
+def _pit_pair(valid):
+    """발표시점(PIT) 기준 (공격형, SPY) 성과. 검증이 없으면 (None, None)."""
+    s = ((valid or {}).get("pit") or {}).get("pit_strategy") or {}
+    b, spy = s.get("basket"), s.get("SPY_benchmark")
+    ok = all(d and d.get(k) is not None for d in (b, spy) for k in ("cagr", "mdd", "sharpe"))
+    return (b, spy) if ok else (None, None)
+
+
+def _verdict(b, spy):
+    """공격형 vs SPY 한 줄 판정 — 수치에서만 도출."""
+    if not b or not spy:
+        return "발표 당시 데이터 검증이 없어 SPY 대비 우위를 말할 수 없습니다."
+
+    def cmp(x, y, better, worse):
+        return better if x > y else worse if x < y else "같고"
+    ret = cmp(b["cagr"], spy["cagr"], "높고", "낮고")
+    dd = cmp(b["mdd"], spy["mdd"], "얕고", "깊고")
+    sh = {"높고": "높습니다", "낮고": "낮습니다", "같고": "같습니다"}[
+        cmp(b["sharpe"], spy["sharpe"], "높고", "낮고")]
+    return f"SPY 보유보다 수익률은 {ret}, 최대낙폭은 {dd}, 위험 대비 수익(Sharpe)은 {sh}."
+
+
+def _headline_perf(valid):
+    """발표 당시 데이터 기준 성과를 맨 앞에, 개정 데이터 백테스트는 참고로 병기."""
+    b, spy = _pit_pair(valid)
+    bt = (valid or {}).get("strategy") or {}
+    rev = next((v for v in bt.get("variants", []) if v["key"] == "basket"), None)
+
+    def row(label, d, style=""):
+        if not d:
+            return f"<tr{style}><td>{label}</td><td colspan='3'>검증 결과 없음</td></tr>"
+        return (f"<tr{style}><td>{label}</td><td>{d['cagr']*100:.1f}%</td>"
+                f"<td>{d['mdd']*100:.0f}%</td><td>{d['sharpe']:.2f}</td></tr>")
+    rows = (row("<b>공격형 — 발표 당시 데이터 기준</b>", b, " style='color:#f59e0b'")
+            + row("SPY 보유", spy or bt.get("benchmark"))
+            + row("<span class='sub'>공격형 — 나중에 수정된 데이터 기준(낙관적, 참고)</span>", rev))
+    return f"""
+<div class="card" style="border-color:#f59e0b">
+  <h4>이 비중을 따랐다면 — 과거 성과 {'(' + bt['period'] + ')' if bt.get('period') else ''}</h4>
+  <p class="prose" style="margin:0 0 8px"><b>{_verdict(b, spy)}</b></p>
+  <div class="tbl-wrap"><table><tr><th>기준</th><th>연수익률</th><th>최대낙폭</th><th>Sharpe</th></tr>{rows}</table></div>
+  <p class="note" style="margin-bottom:0">경제지표는 발표가 늦고 나중에 수정됩니다. 그때 실제로 알 수 있던 값만 쓴 결과가 현실에 가깝습니다. 거래비용 편도 0.3% 반영, 세금·환율 미반영. 과거 성과는 미래를 보장하지 않습니다.</p>
+</div>"""
+
+
+def _allocation_note(reg):
+    """확정 국면(비중)과 최신 신호가 다를 때의 안내."""
+    alloc, sig = reg["alloc_regime_kr"], reg["regime_kr"]
+    if not reg.get("pending"):
+        return f"최신 지표도 확정 국면과 같은 ‘{alloc}’입니다."
+    return (f"최신 지표는 <b style='color:#f59e0b'>‘{sig}’</b>입니다"
+            f"(월간 지표 기준 {reg['signal_months']}개월째). {reg['confirm_months']}개월 이어지기 전까지 "
+            f"비중은 백테스트와 똑같이 <b>{alloc}</b> 기준을 유지합니다.")
 
 
 AXIS_NOTE = {
@@ -545,13 +479,13 @@ def _exec_guide(uni, reg, valid=None):
     """수익+방어 균형 전략을 실제로 굴리는 방법 — 국면 다이얼 + 5단계 절차."""
     basket = uni["regime_index_basket"]
     safe = set(uni.get("safe_assets", []))
-    cur = reg.get("regime", "")
-    # 공격형(권고) 바스켓의 국면별 주식 틸트 — QQQ 중심으로 SPY 초과(영상 EM은 슬리브/약달러시 확대)
+    cur = reg.get("alloc_regime", "")
+    # 공격형(권고) 바스켓의 국면별 자산 구성 요약
     TILT = {
-        "recovery":  "미국 대형성장 QQQ 집중 (DM&gt;EM · USD강세)",
-        "growth":    "QQQ 중심 + 중소형·이머징 슬리브 IWM·EEM·EFA (약달러 시 EM↑)",
-        "slowdown":  "QQQ·SPY 유지 + 배당·방어 DIA + 채권 TLT",
-        "recession": "안전자산 TLT·GLD 최대 + MegaCap 퀄리티만 (USD초강세)",
+        "recovery":  "QQQ 집중 + SPY·IWM, 금 소량",
+        "growth":    "QQQ 중심 + SPY·IWM·EEM·EFA, 금 소량",
+        "slowdown":  "SPY·QQQ·DIA + 장기국채 TLT·금",
+        "recession": "TLT·GLD·SHY 중심, 주식은 SPY·QQQ 소량",
     }
     rows = ""
     for k in ("recovery", "growth", "slowdown", "recession"):
@@ -564,42 +498,29 @@ def _exec_guide(uni, reg, valid=None):
                  f'<td style="color:{c};font-weight:700;white-space:nowrap">{KOR[k]}{" ★현재" if on else ""}</td>'
                  f'<td><b>{eq}%</b></td><td>{tilt}</td></tr>')
     cur_eq = sum(v for s, v in basket.get(cur, {}).items() if s not in safe)
-    # 백테스트 수치 동적 추출
-    bt = (valid or {}).get("strategy", {})
-    byk = {v["key"]: v for v in bt.get("variants", [])}
-    bk, bal = byk.get("basket", {}), byk.get("basket_bal", {})
-    bench = bt.get("benchmark", {})
-    beats = bool(bk and bench and bk.get("cagr", 0) > bench.get("cagr", 0)
-                 and bk.get("mdd", -1) > bench.get("mdd", -1)
-                 and bk.get("sharpe", 0) > bench.get("sharpe", 0))
-    perf = (f'CAGR {bk["cagr"]*100:.1f}% · MDD {bk["mdd"]*100:.0f}% · Sharpe {bk["sharpe"]} — '
-            f'{"SPY 3개 지표 모두 초과" if beats else "SPY 대비 일부 지표 우위"}'
-            if bk else "백테스트 결과 없음")
-    bal_perf = (f'CAGR {bal["cagr"]*100:.1f}% / MDD {bal["mdd"]*100:.0f}% / Sharpe {bal["sharpe"]}' if bal else "")
+    pit_b, pit_spy = _pit_pair(valid)
     return f"""
 <div class="card" style="border-color:#22c55e">
-  <h4>📋 실행 가이드 — 공격형 권고 바스켓을 직접 굴리는 법</h4>
-  <p class="cap">백테스트가 증명한 전략(<b>{perf}</b>)을 따라 하는 절차. 핵심은 <b>"종목 고르기"가 아니라 "국면별 주식비중 + QQQ 틸트"</b>.</p>
+  <h4>📋 실행 가이드 — 백테스트와 같은 방식으로 굴리는 법</h4>
+  <p class="cap">발표 당시 데이터 기준으로 {_verdict(pit_b, pit_spy)} 아래는 그 결과를 낸 규칙 그대로입니다.</p>
   <div class="tbl-wrap"><table>
-   <tr><th>국면</th><th>총 주식비중</th><th>주식 틸트(자산 구성)</th></tr>
+   <tr><th>확정 국면</th><th>총 주식비중</th><th>자산 구성</th></tr>
    {rows}
   </table></div>
   <ol class="prose" style="margin:12px 0 0;padding-left:20px">
-   <li><b>주식비중 다이얼</b> — 현재 <b style="color:#22c55e">{reg.get('regime_kr')} → 주식 {cur_eq}%</b>로 맞춘다. 회복·성장·둔화까진 공격적으로 유지, 침체에만 안전자산으로 줄인다(위 표).</li>
-   <li><b>QQQ 틸트로 상승 흡수</b> — 좋은 국면의 주식 몫을 <b>QQQ(나스닥, 자체 16% 수익엔진)</b> 중심으로 채우는 게 SPY 초과의 핵심. 금·채권(GLD/TLT) 슬리브가 변동성을 잡아 낙폭을 절반으로 줄인다.</li>
-   <li><b>침체에만 방어 전환</b> — 침체로 확정되면 안전자산(TLT·GLD·SHY) 최대화 + MegaCap 퀄리티만. 그 외 국면은 SPY 10개월 이동평균이 깨질 때만 주식을 줄이는 보조 안전판을 둔다(좋은 국면 일시 하락은 무시).</li>
-   <li><b>리밸런싱 규율</b> — 점검은 월 1회 + 국면 전환 즉시. 목표비중과 <b>±5%p 이상</b> 벌어진 항목만 손본다(과잉매매·세금 방지).</li>
-   <li><b>과열 관리</b> — 종목의 <b>⚠과열</b>(200DMA 이격 20%↑·RSI 70↑)은 신규진입을 미루고 분할 익절. 좋은 국면이라도 과열 종목엔 비중 상한을 둔다.</li>
+   <li><b>확정 국면만 따른다</b> — 새 국면이 3개월(침체는 2개월) 이어져야 비중을 바꾼다. 현재 확정 국면은 <b>{reg.get('alloc_regime_kr')} → 주식 {cur_eq}%</b>.</li>
+   <li><b>월 1회 점검</b> — 월말에 목표비중으로 맞춘다. 주중 가격 변동이나 한 달짜리 신호로는 바꾸지 않는다.</li>
+   <li><b>바스켓 ETF만 쓴다</b> — 섹터 ETF와 개별종목은 이 성과에 들어 있지 않다. 섞으면 위 수치와 다른 전략이 된다.</li>
+   <li><b>매달 적립한다면</b> — 아래 적립식 비교를 먼저 본다. 국면에 따라 비중을 바꾸는 방식이 단순 적립보다 나은지 거기서 확인한다.</li>
   </ol>
-  <p class="note" style="margin-top:8px">⚠ <b>영상 프레임 vs 수익</b>: 영상은 성장을 '이머징(한국 등) 주도'로 보지만, 지난 20년 <b>미국 예외주의</b>로 성장에 EM을 전면 적용하면 과거 CAGR이 크게 하락했다. 그래서 SPY 초과를 위해 코어는 <b>미국·QQQ</b>를 유지하고 EM/Non-US는 슬리브로만(약달러 확인 시 확대). 더 안정적인 분산·EM 충실 버전을 원하면 검증탭의 <b>균형형</b>({bal_perf})을 쓰면 된다. 위 비중은 예시, 본인 성향에 맞춰 조절. 교육용.</p>
+  <p class="note" style="margin-top:8px">영상은 성장 국면을 신흥국 주도로 보지만, 바스켓은 미국·QQQ 중심이고 신흥국·선진국은 일부만 담는다. 이 구성은 미국 대형 기술주가 유난히 강했던 기간을 보고 정한 것이라 앞으로도 유리하다는 보장은 없다. 교육용.</p>
 </div>"""
 
 
 def _current_validation_panel(reg, uni, bt):
     """역사적 검증과 현재 국면 적용 판단을 분리해 보여주는 패널."""
-    regime = reg.get("regime", "transition")
-    label = reg.get("regime_kr", regime)
-    playbook = uni.get("regime_playbook", {}).get(regime, {})
+    regime = reg.get("alloc_regime", "transition")
+    label = reg.get("alloc_regime_kr", regime)
     basket = uni.get("regime_index_basket", {}).get(regime, {})
     safe = set(uni.get("safe_assets", []))
     equity = sum(v for symbol, v in basket.items() if symbol not in safe)
@@ -614,15 +535,14 @@ def _current_validation_panel(reg, uni, bt):
         for scenario, impact in stress.items()
     )
     bt_period = bt.get("period", "") if bt else ""
-    status = "확정" if not reg.get("provisional") else "잠정"
     return f"""
 <div class="card" style="border-color:#3b82f6">
-  <h4>현재 국면 적용 판단 — {label} ({status})</h4>
-  <p class="cap">기준일 <b>{reg.get('as_of', '—')}</b> · 신뢰도 <b>{reg.get('confidence', '—')}</b> · 역사적 백테스트 기간 <b>{bt_period or '—'}</b></p>
-  <div class="kpi"><span>현재 주식비중</span><b>{equity}%</b><span>적용 스타일</span><b>{playbook.get('style', '중립·관망')}</b></div>
+  <h4>현재 적용 비중 — 확정 국면 {label}</h4>
+  <p class="cap">기준일 <b>{reg.get('as_of', '—')}</b> · 역사적 백테스트 기간 <b>{bt_period or '—'}</b></p>
+  <div class="kpi"><span>현재 주식비중</span><b>{equity}%</b></div>
   <div class="tbl-wrap"><table><tr><th>티커</th><th>자산</th><th>목표비중</th></tr>{rows}</table></div>
   <div class="tbl-wrap" style="margin-top:10px"><table><tr><th>단순 충격 시나리오</th><th>현재 바스켓 예상 영향</th></tr>{stress_rows}</table></div>
-  <p class="note" style="margin-bottom:0"><b>현재 적용:</b> {playbook.get('stance', '중립·관망')} · {playbook.get('index_note', '')}<br>
+  <p class="note" style="margin-bottom:0">{_allocation_note(reg)}<br>
   <b>중요:</b> 아래 역사적 성과표는 전체 기간의 고정 검증입니다. 국면이 바뀌어도 과거 CAGR·MDD·Sharpe를 다시 쓰지 않습니다. 충격 시나리오는 예측이 아닌 단순 민감도 계산입니다. 실제 의사결정에는 이 패널의 현재 국면 바스켓을 사용합니다.</p>
 </div>"""
 
@@ -718,9 +638,8 @@ def _validation_tab(valid, reg=None, uni=None):
         def row(s, kind=""):
             cls = {"bench": ' style="color:#22c55e;font-weight:700"',
                    "best": ' style="color:#f59e0b;font-weight:700"'}.get(kind, "")
-            extra = "" if kind == "bench" else f'<td>{s.get("ann_turnover","")}</td>'
             mark = " ★" if kind == "best" else (" (벤치)" if kind == "bench" else "")
-            label = s["label"].replace("★SPY초과", "")
+            label = s["label"]
             return (f'<tr{cls}><td>{label}{mark}</td><td>{s["cagr"]*100:.1f}%</td>'
                     f'<td>{s["mdd"]*100:.0f}%</td><td>{s["sharpe"]}</td>'
                     f'<td>{s.get("ann_turnover","-") if kind!="bench" else "-"}</td></tr>')
@@ -728,31 +647,15 @@ def _validation_tab(valid, reg=None, uni=None):
         for s in sorted(bt["variants"], key=lambda x: x["sharpe"], reverse=True):
             rows += row(s, "best" if s["key"] == bt["best"] else "")
         bt_html = (
-            f'<div class="card"><h4>전략 백테스트 vs SPY — 변형 비교 ({bt["period"]})</h4>'
+            f'<div class="card"><h4>참고: 나중에 수정된 데이터 기준 백테스트 — 실제보다 낙관적 ({bt["period"]})</h4>'
             f'<div class="tbl-wrap"><table><tr><th>전략</th><th>CAGR</th><th>MDD</th><th>Sharpe</th><th>연회전</th></tr>{rows}</table></div>'
             f'<p class="cap">비용 편도 {bt["params"]["cost_oneway"]*100}%(스프레드·슬리피지 포함) · 추세필터 {bt["params"]["trend_filter"]} · '
             f'Sharpe는 무위험수익률(3M 국채, {bt["params"].get("risk_free", "")}) 차감한 초과수익 기준. '
-            f'★=위험조정성과 최적(=권고 바스켓). 결과는 실행 시점의 바스켓·가격·금리 데이터로 계산됩니다.</p>'
+            f'★=이 표(나중에 수정된 데이터 기준)에서 Sharpe가 가장 높은 전략. 결과는 실행 시점의 바스켓·가격·금리 데이터로 계산됩니다.</p>'
             f'<canvas id="btChart" height="80"></canvas></div>')
-    # 결론 수치 — 백테스트 결과에서 동적 추출(하드코딩 동기화 문제 제거)
-    byk = {v["key"]: v for v in bt.get("variants", [])} if bt else {}
-    bk, bal, bch = byk.get("basket", {}), byk.get("basket_bal", {}), (bt.get("benchmark", {}) if bt else {})
-
-    def _fmt(d):
-        return (f'CAGR {d.get("cagr",0)*100:.1f}% / MDD {d.get("mdd",0)*100:.0f}% / Sharpe {d.get("sharpe",0)}'
-                if d else "—")
-    beats_spy = bool(bk and bch and bk.get("cagr", 0) > bch.get("cagr", 0)
-                     and bk.get("mdd", -1) > bch.get("mdd", -1)
-                     and bk.get("sharpe", 0) > bch.get("sharpe", 0))
-    comparison = "CAGR·MDD·Sharpe 3개 모두 우위" if beats_spy else "SPY 대비 일부 지표 우위 — 초과성과를 단정하지 않음"
-    concl = (
-        f'<p class="prose"><b>레버리지 없이 SPY를 이긴다.</b> <b>공격형(권고 바스켓)</b>은 좋은 국면(회복·성장)과 둔화까지 '
-        f'고베타 <b>QQQ 중심</b>으로 채워 상승을 먹고, 안전자산(금·채권) 슬리브로 변동성을 잡고, 침체에만 안전자산을 최대화한다 → '
-        f'<b>{_fmt(bk)}</b> 로 SPY(<b>{_fmt(bch)}</b>) 대비 <b>{comparison}</b>. '
-        f'더 안정적인 걸 원하면 <b>균형형</b>({_fmt(bal)}, 낙폭 최소)을 선택. (revised 데이터+1M lag, vintage 미적용)</p>')
     disclosure = (
-        '<div class="card" style="border-color:#f59e0b55"><h4>⚠ 정직 공시 — 초과수익의 출처</h4>'
-        '<p class="cap" style="margin:0">이 초과수익의 <b>상당 부분은 순수 매크로가 아니라 가격 추세추종에서 나온다.</b> '
+        '<div class="card" style="border-color:#f59e0b55"><h4>⚠ 백테스트 수익의 출처</h4>'
+        '<p class="cap" style="margin:0">나중에 수정된 데이터에서 보이는 초과수익의 <b>상당 부분은 순수 매크로가 아니라 가격 추세추종에서 나온다.</b> '
         '선행축에 S&P500 주가가 포함돼 "주가↑→회복/성장 판정→주식↑"의 일부 순환이 있다. '
         '검증(가격 선행지표를 빼고 재백테스트, 2026-06): 공격형이 <b>9.6% / -44% / 0.57</b>로 떨어져 <b>SPY에 진다</b>. '
         '즉 엣지의 약 절반은 트렌드팔로잉 성격이며 순수 매크로 알파는 제한적이다. '
@@ -794,11 +697,10 @@ def _validation_tab(valid, reg=None, uni=None):
     analysis_html = _performance_analysis(bt)
     return f"""
 {current}
-{concl}
+{pit_card}
 {bt_html}
 {analysis_html}
 {disclosure}
-{pit_card}
 {dca_html}
 {nber_html}
 <p class="note">국면 판정 정확도(NBER)와 전략 수익/위험을 분리 검증. '맞히는 것'과 '버는 것'은 별개 — 둘 다 수치로 본다.</p>"""
@@ -845,14 +747,16 @@ def build(out_path=None):
         f'<tr><td>{s["rank"]}</td><td class="sym">{s["symbol"]}</td>'
         f'<td><b>{s["name"]}</b></td><td>{s["gics_kr"]} · <span class="sub">{s["sub"]}</span></td>'
         f'<td style="text-align:center">{_rsi_chip(s.get("rsi"))}</td>'
-        f'<td class="mtr">{_hot_badge(s["metric"])}</td><td class="dsc mobhide">{s["desc"]}</td></tr>'
+        f'<td class="mtr">{_hot_badge(s["metric"])}</td></tr>'
         for s in stocks_detail)
-    # 종목이 실제로 어느 섹터에서 뽑혔는지(패널과 정합) — 설명 문구 동적화
-    _picked_secs = list(dict.fromkeys(s["gics_kr"] for s in stocks_detail))
-    picked_secs_kr = "·".join(_picked_secs) if _picked_secs else "유리 섹터"
+    stock_table = (f'''<div class="tbl-wrap"><table>
+   <tr><th>#</th><th>종목</th><th>종목명</th><th>섹터 · 세부업종</th><th>RSI</th><th>지표</th></tr>
+   {stock_rows}
+  </table></div>''' if stock_rows else
+                   '<p class="prose"><b>이번에는 조건을 통과한 종목이 없습니다.</b></p>')
 
     # 자산배분 바스켓 총 주식비중(현재 국면)
-    _breg = reg.get("regime")
+    _breg = reg.get("alloc_regime")
     _basket = uni.get("regime_index_basket", {}).get(_breg, {})
     _safe = set(uni.get("safe_assets", []))
     equity_pct = sum(w for e, w in _basket.items() if e not in _safe)
@@ -862,8 +766,8 @@ def build(out_path=None):
                "slowdown": "방어·배당 + 채권", "recession": "안전자산 최대", "transition": "중립·관망"}
     stance_short = _STANCE.get(_breg, "중립·관망")
     prov_badge = ('<span style="background:#f59e0b22;color:#f59e0b;border:1px solid #f59e0b;'
-                  'border-radius:20px;padding:1px 9px;font-weight:700;font-size:12px">⚠ 잠정 (3개월 확정 전)</span>'
-                  if reg.get("provisional") else '<span style="color:#22c55e;font-weight:700">✓ 확정</span>')
+                  'border-radius:20px;padding:1px 9px;font-weight:700;font-size:12px">⚠ 새 신호 확정 전</span>'
+                  if reg.get("pending") else '<span style="color:#22c55e;font-weight:700">✓ 최신 신호와 일치</span>')
 
     # 진행 중 월의 잠정 국면(선행 나우캐스트) — 히트맵에 '잠정'으로 표기
     prov_tail = provisional_tail()
@@ -928,7 +832,7 @@ def build(out_path=None):
         f'<figure><figcaption>{cap}</figcaption><img src="{src}"/></figure>' for cap, src in imgs)
 
     trig = reg.get("recession_trigger", {})
-    rc = REGIME_COLOR.get(reg.get("regime"), "#666")
+    rc = REGIME_COLOR.get(_breg, "#666")
     sc = reg["scores"]
 
     html = f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
@@ -965,17 +869,12 @@ h1{{font-size:21px}} h2{{font-size:15px;color:#93c5fd;margin-top:30px;border-bot
 .rrow span:first-child{{color:#6b7280;min-width:70px;flex-shrink:0}} .rrow.alert{{color:#f59e0b}}
 table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:6px 8px;text-align:left;border-bottom:1px solid #1f2937}}
 .sym{{font-weight:700;color:#93c5fd}}
-.sub{{color:#6b7280;font-size:12px}} .mtr{{color:#22c55e;font-size:12px;white-space:nowrap}} .dsc{{color:#9ca3af;font-size:12px;line-height:1.5}}
+.sub{{color:#6b7280;font-size:12px}} .mtr{{color:#22c55e;font-size:12px;white-space:nowrap}}
 .rsi{{display:inline-block;min-width:30px;text-align:center;font-size:12px;font-weight:700;border-radius:6px;padding:2px 6px}}
 .pf{{width:100%;border-collapse:collapse}} .pf td{{padding:5px 8px;font-size:13px;border-bottom:1px solid #161c28}}
 .pf td.wt{{text-align:right;font-weight:700;color:#e5e7eb;white-space:nowrap}}
 .pf th.grp{{text-align:left;font-size:11px;font-weight:700;padding:8px 8px 3px;letter-spacing:.3px}}
-.pf th.grp.core{{color:#93c5fd}} .pf th.grp.sat{{color:#fbbf24}} .pf th.grp.safe{{color:#9ca3af}}
-.pf td.stk{{padding-left:22px;color:#9ca3af;font-size:12px}} .pf td.wt.stk{{color:#9ca3af;font-weight:600}}
-.ctag{{display:inline-block;font-size:10.5px;font-weight:700;border:1px solid;border-radius:5px;padding:0 5px;margin-left:4px}}
-.kind{{display:inline-block;font-size:9.5px;font-weight:700;border-radius:4px;padding:0 4px;margin-left:3px;vertical-align:middle}}
-.kind.stk{{color:#60a5fa;background:#60a5fa1e;border:1px solid #60a5fa55}}
-.kind.etf{{color:#9ca3af;background:#9ca3af1e;border:1px solid #9ca3af55}}
+.pf th.grp.core{{color:#93c5fd}} .pf th.grp.safe{{color:#9ca3af}}
 table.heat{{font-size:11px;text-align:center}} table.heat td,table.heat th{{border:1px solid #0b0f17;text-align:center;padding:3px 4px;color:#fff}}
 table.heat td.yr{{background:#111827;font-weight:700}}
 .lg{{margin-right:14px;font-size:12px}} .lg i{{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:4px;vertical-align:-1px}}
@@ -1008,14 +907,14 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
   .banner{{padding:15px 16px;gap:14px}} .banner .rg{{font-size:26px}}
   .scores{{gap:14px;flex-wrap:wrap}} .scores b{{font-size:18px}}
   .grid,.igrid,.rgrid{{grid-template-columns:1fr;gap:12px}}
-  .tab-btn{{padding:8px 10px;font-size:13px;flex:1;min-width:0;text-align:center}}
+  .tab-btn{{padding:8px 10px;font-size:13px;flex:1 1 auto;white-space:nowrap;text-align:center}}
   .tlong{{display:none}}
   .stance{{width:100%}}
   .card{{padding:12px}} .card .big{{font-size:22px}}
   table{{font-size:12px}} th,td{{padding:5px 5px;vertical-align:top}}
   th{{white-space:nowrap;font-size:11px}}
   td.sym{{white-space:nowrap;font-weight:700}}
-  td b,td .sub,.mtr,.dsc{{overflow-wrap:anywhere}}
+  td b,td .sub,.mtr{{overflow-wrap:anywhere}}
   .sub{{font-size:11px}}
   .mobhide{{display:none}}
   .mtr{{white-space:normal}}
@@ -1033,14 +932,15 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
   <div class="tab-btn on" data-t="dash">① 대시보드</div>
   <div class="tab-btn" data-t="ind">② 지표<span class="tlong">(선행·동행·후행)</span></div>
   <div class="tab-btn" data-t="val">③ 검증<span class="tlong">(백테스트)</span></div>
-  <div class="tab-btn" data-t="doc">④ 설명</div>
+  <div class="tab-btn" data-t="ref">④ 참고<span class="tlong">(섹터·종목)</span></div>
+  <div class="tab-btn" data-t="doc">⑤ 설명</div>
 </div>
 
 <!-- ===== 탭1 대시보드 ===== -->
 <div class="tab on" id="dash">
 <div class="banner">
-  <div><div class="rg">{reg.get('regime_kr')}</div><div class="meta">{reg.get('regime')} · 신뢰도 {reg.get('confidence')} · {prov_badge}</div></div>
-  <div class="stance"><div class="meta">권장 스탠스</div><div><b style="font-size:20px;color:#22c55e">주식 {equity_pct}%</b> · {stance_short}</div></div>
+  <div><div class="meta">확정 국면</div><div class="rg">{reg.get('alloc_regime_kr')}</div><div class="meta">최신 신호: {reg.get('regime_kr')}(신뢰도 {reg.get('confidence')}) · {prov_badge}</div></div>
+  <div class="stance"><div class="meta">백테스트와 같은 비중</div><div><b style="font-size:20px;color:#22c55e">주식 {equity_pct}%</b> · {stance_short}</div></div>
   <div class="scores">
     <div><div class="meta">선행</div><b style="color:#3b82f6">{sc['leading']:+.2f}</b></div>
     <div><div class="meta">동행</div><b style="color:#22c55e">{sc['coincident']:+.2f}</b></div>
@@ -1050,7 +950,15 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
 </div>
 {freshness}
 
-<h2>판정 근거 (왜 {reg.get('regime_kr')}인가)</h2>
+<h2>지금 비중과 과거 성과</h2>
+<div class="grid">
+  <div class="card"><h4>자산배분 바스켓 <span style="color:{rc}">· 주식 {equity_pct}%</span></h4>
+    <p class="cap" style="margin:2px 0 8px">{_allocation_note(reg)} 이 비중은 함께 표시한 과거 성과를 계산한 비중과 같습니다.</p>
+    {_portfolio(uni, _breg)}</div>
+  {_headline_perf(valid)}
+</div>
+
+<h2>최신 신호의 판정 근거 (왜 {reg.get('regime_kr')}인가)</h2>
 {_basis_panel(explain, reg)}
 {_regime_matrix(explain, reg)}
 
@@ -1068,23 +976,6 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
 <div>{legend}</div>{_heatmap(timeline, prov_tail)}
 {prov_note}
 
-<h2>투자 추천 — {reg.get('regime_kr')} 국면</h2>
-<p class="cap">국면 → 유리 섹터 → 모멘텀 랭킹. 음수(빨강)는 이론상 유리 섹터라도 현재 약세임을 뜻함.</p>
-<div class="grid">
-  <div class="card"><h4>자산배분 바스켓 <span style="color:#22c55e">· 총 주식비중 {equity_pct}%</span></h4>
-    <p class="cap" style="margin:2px 0 8px"><b>코어-새틀라이트 통합</b>: <span style="color:#93c5fd">코어</span>=백테스트된 광의 베타(SPY 초과의 근거), <span style="color:#fbbf24">새틀라이트</span>=국면 주도 섹터를 <b>팩터 상위 종목</b>으로 채우되 섹터별로 3가지 판정(<span style="color:#22c55e">주식만</span>/<span style="color:#fbbf24">주식+ETF</span>/<span style="color:#9ca3af">ETF만</span>).</p>
-    <p class="cap" style="margin:2px 0 8px;border-left:3px solid #f59e0b;padding-left:8px;background:#f59e0b12"><b style="color:#f59e0b">⚠ 검증된 부분은 코어뿐입니다.</b> 새틀라이트(약 25%)는 <b>백테스트로 검증되지 않았고, 이 도구 자신의 검증 결과(“섹터·종목 선택은 초과수익 없음”)와도 상충</b>합니다. 개별종목은 생존편향·발표시점 편향도 있습니다. <b>실행 신호가 아니라 “어느 산업이 주도하나”를 보는 아이디어 참고용</b>으로만 쓰세요.</p>
-    {_portfolio(uni, reg.get('regime',''), sectors, stocks_detail)}</div>
-  <div class="card"><h4>섹터 ETF (6M 모멘텀순)</h4>{sector_bars}</div>
-</div>
-<div class="card" style="margin-top:16px">
-  <h4>S&P500 개별종목 — {reg.get('regime_kr')} 국면 주도 섹터, 팩터 상위</h4>
-  <p class="note" style="margin:0 0 10px">선별 방식: <b>위 섹터 패널의 양(+)모멘텀 favored 섹터 → 그 안에서 팩터 랭킹</b>. 즉 <b>화면에 뜨는 뜨거운 섹터({picked_secs_kr})에서 종목을 뽑습니다</b>(패널·종목 정합). 기본 엔진 6M 모멘텀, 옵션 trading_america 펀더멘털 3팩터(V/M/D). 음수 스코어(평균 이하)는 제외.<br><b>RSI</b>는 상시 표기(제외 안 함): <span style="color:#ef4444;font-weight:700">≥70 과매수</span> · <span style="color:#22c55e;font-weight:700">55~70 강세</span> · <span style="color:#9ca3af;font-weight:700">45~55 중립</span> · <span style="color:#3b82f6;font-weight:700">&lt;45 약세</span>. RSI가 높을수록 모멘텀이 강하다는 뜻 — 중장기는 분할·익절 주의, 단타 진입 판단엔 참고가 됩니다.</p>
-  <div class="tbl-wrap"><table>
-   <tr><th>#</th><th>종목</th><th>종목명</th><th>섹터 · 세부업종</th><th>RSI</th><th>지표</th><th class="mobhide">설명</th></tr>
-   {stock_rows}
-  </table></div>
-</div>
 </div>
 
 <!-- ===== 탭2 지표 ===== -->
@@ -1096,13 +987,27 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
 
 <!-- ===== 탭3 검증 ===== -->
 <div class="tab" id="val">
-<h2>실행 가이드 — 수익+방어 균형 전략</h2>
+<h2>과거 성과 — 발표 당시 데이터 기준</h2>
+{_headline_perf(valid)}
+<h2>실행 가이드</h2>
 {_exec_guide(uni, reg, valid)}
 <h2>전략 검증 — "맞히는가" & "버는가"</h2>
 {_validation_tab(valid, reg, uni)}
 </div>
 
-<!-- ===== 탭4 설명 ===== -->
+<!-- ===== 탭4 참고(섹터·종목) — 권고 비중과 무관 ===== -->
+<div class="tab" id="ref">
+<h2>섹터·종목 참고 — {reg.get('alloc_regime_kr')} 국면</h2>
+<div class="card" style="border-color:#f59e0b;margin-bottom:16px"><p class="prose" style="margin:0"><b>매수 추천이 아닙니다.</b> 여기 나온 섹터와 종목은 권고 비중에 들어 있지 않고, 이 선별 방식은 수익이 검증되지 않았습니다. 섹터를 골라 담는 전략은 검증 탭의 백테스트에서 SPY보다 성과가 낮았습니다. 어느 산업이 강한지 살펴보는 용도로만 쓰세요.</p></div>
+<div class="card"><h4>이 국면에 유리하다고 보는 섹터 ETF (6개월 수익률순)</h4>{sector_bars}</div>
+<div class="card" style="margin-top:16px">
+  <h4>S&P500 개별종목 — 조건을 통과한 종목</h4>
+  <p class="note" style="margin:0 0 10px">위에서 6개월 수익률이 플러스인 섹터의 종목을 모멘텀·시가총액·과열 정도로 점수화합니다. <b>점수가 0 이하이거나 극단 과열(RSI 75 초과 또는 6개월 100% 초과 상승)이면 제외</b>하며, 통과한 종목이 없으면 비워 둡니다. 목록은 매주 크게 바뀔 수 있습니다.</p>
+  {stock_table}
+</div>
+</div>
+
+<!-- ===== 탭5 설명 ===== -->
 <div class="tab" id="doc">
 <h2>국면 센싱이란?</h2>
 <div class="prose">
@@ -1148,8 +1053,8 @@ for(const id in IND){{const el=document.getElementById('c_'+id);if(!el)continue;
 const BT={json.dumps(bt_curves)};
 if(BT.dates&&document.getElementById('btChart')){{new Chart(btChart,{{type:'line',data:{{labels:BT.dates,datasets:[
   {{label:'SPY 단순보유',data:BT.benchmark,borderColor:'#22c55e',borderWidth:1.6,pointRadius:0,tension:.2}},
-  {{label:'공격형 바스켓(SPY초과)',data:BT.basket,borderColor:'#a855f7',borderWidth:2.4,pointRadius:0,tension:.2}},
-  {{label:'균형형 바스켓(효율최고)',data:BT.basket_bal,borderColor:'#3b82f6',borderWidth:1.6,pointRadius:0,tension:.2}},
+  {{label:'공격형 바스켓',data:BT.basket,borderColor:'#a855f7',borderWidth:2.4,pointRadius:0,tension:.2}},
+  {{label:'균형형 바스켓',data:BT.basket_bal,borderColor:'#3b82f6',borderWidth:1.6,pointRadius:0,tension:.2}},
   {{label:'SPY 국면타이밍(순수방어)',data:BT.spy_timed,borderColor:'#6b7280',borderWidth:1.2,pointRadius:0,tension:.2}}]}},
   options:{{plugins:{{legend:{{labels:{{color:'#e5e7eb'}}}}}},scales:{{x:{{ticks:{{color:'#6b7280',maxTicksLimit:12}},grid:{{display:false}}}},y:{{type:'logarithmic',ticks:{{color:'#6b7280'}},grid:{{color:'#1f293755'}}}}}}}}}});}}
 const DCA={json.dumps(dca_curves)};

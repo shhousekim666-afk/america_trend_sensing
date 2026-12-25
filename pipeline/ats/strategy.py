@@ -137,8 +137,8 @@ def sel_basket_bal(prev, reg, rets, mom6, spym, pb):
 # (key, label, select_fn, filter_mode, use_beta): filter_mode='all'/'defensive'/'none'
 # 바스켓은 비중 자체가 위험노출을 표현 → use_beta=False, 필터 없음(방어 내장).
 VARIANTS = [
-    ("basket", "공격형 — 권고 바스켓(QQQ중심+침체방어) ★SPY초과", sel_basket, "none", False),
-    ("basket_bal", "균형형 — 분산 바스켓(낙폭최소·효율최고)", sel_basket_bal, "none", False),
+    ("basket", "공격형 — 권고 바스켓(QQQ중심+침체방어)", sel_basket, "none", False),
+    ("basket_bal", "균형형 — 분산 바스켓(낙폭 축소)", sel_basket_bal, "none", False),
     ("spy_timed", "SPY 국면타이밍(순수방어)", sel_spy, "all", True),
     ("current", "섹터 favored 상위4(섹터선택 알파없음 참고)", sel_current, "all", True),
 ]

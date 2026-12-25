@@ -20,7 +20,8 @@ from .regime import current_regime
 _TRADING_6M = 126
 _TRADING_3M = 63
 _MAX_PER_SECTOR = 3      # 종목 섹터 분산(단일 섹터 몰빵 방지 — 예: 에너지 5개 방지)
-_MIN_STOCKS = 6          # 음수 스코어 컷 후 최소 노출 개수(빈 목록 방지)
+_EXTREME_RSI = 75        # 극단 과열 컷(참고 목록에서 제외)
+_EXTREME_MOM6 = 100
 _CANDIDATE_CAP = 45      # 펀더멘털 스코어링 전 모멘텀 프리필터 상한(속도)
 
 
@@ -135,12 +136,22 @@ def _diversify(rows, top_n):
     return out
 
 
+def _select_stocks(rows, top_n):
+    """점수 양(+)·극단 과열 아님만 남기고 섹터 분산. 통과 종목이 없으면 빈 목록 그대로 둔다."""
+    ok = [r for r in rows
+          if r["final"] > 0
+          and (r.get("rsi") is None or r["rsi"] <= _EXTREME_RSI)
+          and (r.get("mom6m") is None or r["mom6m"] <= _EXTREME_MOM6)]
+    ok.sort(key=lambda x: x["final"], reverse=True)
+    return _diversify(ok, top_n)
+
+
 def recommend(top_sectors: int = 8, top_stocks: int = 15,
               use_ta: bool = True, as_of: str | None = None) -> dict:
     reg = current_regime()
     if "error" in reg:
         return reg
-    regime = reg["regime"]
+    regime = reg["alloc_regime"]  # 백테스트와 같은 확정 국면
     uni = load_universe()
     pb = uni["regime_playbook"].get(regime, {})
     gics_to_etf = uni["gics_to_etf"]
@@ -259,14 +270,10 @@ def recommend(top_sectors: int = 8, top_stocks: int = 15,
                     "vol": vol_map.get(sym), "mcap": caps.get(sym), **_oh_fields(sym),
                 })
 
-        rows.sort(key=lambda x: x["final"], reverse=True)
-        # 평균 이하(음수 스코어) tail 제거 — '추천'은 양(+)만. 단 최소 개수는 보장(빈 목록 방지).
-        positive = [r for r in rows if r["final"] > 0]
-        pool = positive if len(positive) >= _MIN_STOCKS else rows
-        stocks = _diversify(pool, top_stocks)
+        stocks = _select_stocks(rows, top_stocks)
 
     result = {
-        "as_of": reg["as_of"], "regime": regime, "regime_kr": reg["regime_kr"],
+        "as_of": reg["as_of"], "regime": regime, "regime_kr": reg["alloc_regime_kr"],
         "confidence": reg["confidence"], "provisional": reg["provisional"],
         "stance": pb.get("stance", ""), "region": pb.get("region", ""),
         "style": pb.get("style", ""), "currency": pb.get("currency", ""),
