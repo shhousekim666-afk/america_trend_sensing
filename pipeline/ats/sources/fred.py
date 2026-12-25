@@ -6,7 +6,7 @@ TE가 표시하는 미국 매크로(실업률=BLS 등)와 동일 원본을 안�
 
 from datetime import date, datetime
 
-import requests
+from . import http
 
 _BASE = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 _TIMEOUT = 30
@@ -14,8 +14,7 @@ _TIMEOUT = 30
 
 def fetch(series_id: str, start_date: str = "2000-01-01") -> list[tuple[date, float]]:
     """(obs_date, value) 리스트. 결측치('.')는 건너뜀."""
-    r = requests.get(_BASE, params={"id": series_id, "cosd": start_date}, timeout=_TIMEOUT)
-    r.raise_for_status()
+    r = http.get(_BASE, params={"id": series_id, "cosd": start_date}, timeout=_TIMEOUT)
     out: list[tuple[date, float]] = []
     lines = r.text.strip().splitlines()
     for line in lines[1:]:  # 헤더 스킵

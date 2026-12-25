@@ -27,6 +27,7 @@ open report.html
 - **매월 25일**(데이터 발표 후) 국면 갱신 + **매주 월요일** 가격/추천 갱신 (cron)
 - 파이프라인 실행 → `report.html` 생성 → **GitHub Pages 로 배포**
 - 수동 실행: Actions 탭 → Run workflow
+- 데이터 누락 시: 핵심 지표·가격이 빠지면 배포를 멈추고 직전 대시보드를 유지합니다. Trading Economics 현재값 같은 보조 데이터만 빠지면 배포는 하고 `notify` 작업을 실패로 표시합니다.
 
 ### 최초 설정
 1. 이 저장소를 GitHub 에 push

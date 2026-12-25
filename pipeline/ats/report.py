@@ -921,8 +921,8 @@ def build(out_path=None):
 
     te_cards = "".join(
         f'<div class="card"><h4>{t["name"]}</h4>'
-        f'<div class="big">{t["value"]} <span class="per">{t["period"]}</span></div>'
-        f'<div class="fc">예측(Forecast): {t["forecast"]}</div></div>' for t in te_list)
+        f'<div class="big">{"수집 실패" if t["value"] is None else t["value"]} <span class="per">{t["period"]}</span></div>'
+        f'<div class="fc">예측(Forecast): {t["forecast"] or "없음"}</div></div>' for t in te_list)
 
     slide_imgs = "".join(
         f'<figure><figcaption>{cap}</figcaption><img src="{src}"/></figure>' for cap, src in imgs)

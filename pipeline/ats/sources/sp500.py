@@ -3,15 +3,15 @@
 import io
 
 import pandas as pd
-import requests
+
+from . import http
 
 _URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 _HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
 
 
 def fetch_constituents() -> list[dict]:
-    r = requests.get(_URL, headers=_HEADERS, timeout=30)
-    r.raise_for_status()
+    r = http.get(_URL, headers=_HEADERS, timeout=30)
     df = pd.read_html(io.StringIO(r.text))[0]
     out = []
     for _, row in df.iterrows():

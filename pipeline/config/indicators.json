@@ -240,7 +240,7 @@
   "_te_chart_pages_comment": "지표별 TE 원본 차트(이미지) 페이지. 페이지 HTML에서 실제 차트 PNG(심볼 포함) URL을 추출해 te_charts/<id>.png 로 저장. t10y2y(금리차 스프레드)는 TE 단일 차트 없어 제외(FRED 차트 사용).",
   "te_chart_pages": {
     "sp500": "https://ko.tradingeconomics.com/united-states/stock-market",
-    "pmi_mfg": "https://ko.tradingeconomics.com/united-states/manufacturing-pmi",
+    "pmi_mfg": "https://ko.tradingeconomics.com/united-states/business-confidence",
     "new_orders": "https://ko.tradingeconomics.com/united-states/factory-orders",
     "umcsent": "https://ko.tradingeconomics.com/united-states/consumer-confidence",
     "initial_claims": "https://ko.tradingeconomics.com/united-states/jobless-claims",
@@ -267,7 +267,7 @@
       "id": "pmi_mfg",
       "name": "ISM 제조업 PMI",
       "axis": "leading",
-      "url": "https://ko.tradingeconomics.com/united-states/manufacturing-pmi",
+      "url": "https://ko.tradingeconomics.com/united-states/business-confidence",
       "te_symbol": "napmpmi",
       "role": "expansion_check",
       "note": "PMI 50 이상=확장. 선행축 레벨 확인용(모멘텀은 new_orders)."

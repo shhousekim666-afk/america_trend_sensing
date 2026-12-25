@@ -147,7 +147,7 @@ def cmd_report():
 
 def cmd_update():
     """주기 실행/CI용 — 전체 파이프라인 일괄. 각 단계 독립 실패 허용(리포트는 항상 시도).
-    데이터 품질 CRITICAL 또는 단계 예외 발생 시 비정상 종료(exit 1)로 CI에 알림(C2)."""
+    종료코드: 0=정상, 1=CRITICAL·단계 실패(배포 중단), 2=DEGRADED(배포는 하고 CI에 알림)."""
     import traceback
     from .collect import run_all
     from .regime import persist_history
@@ -172,6 +172,12 @@ def cmd_update():
         for i in crit:
             print(f"   - {i['where']}: {i['msg']}")
         sys.exit(1)
+    degraded = [i for i in issues if i["level"] == "DEGRADED"]
+    if degraded:
+        print(f"\n[update] ⚠ 일부 데이터 누락 {len(degraded)}건 — 리포트는 정상 생성")
+        for i in degraded:
+            print(f"   - {i['where']}: {i['msg']}")
+        sys.exit(2)
     print("[update] 전체 정상 ✓")
 
 

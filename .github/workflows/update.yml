@@ -20,9 +20,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      degraded: ${{ steps.pipeline.outputs.degraded }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -31,10 +33,20 @@ jobs:
         working-directory: pipeline
         run: python -m pytest tests/ -q
       - name: Run pipeline (collect → regime → recommend → report)
+        id: pipeline
         working-directory: pipeline
         env:
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
-        run: python -m ats.cli update
+        run: |
+          code=0
+          python -m ats.cli update || code=$?
+          # 2 = 보조 데이터만 누락: 배포는 진행하고 마지막 notify 작업에서 실패로 알림
+          if [ "$code" -eq 2 ]; then
+            echo "degraded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::일부 보조 데이터를 수집하지 못했습니다. 이 단계의 로그를 확인하세요."
+          elif [ "$code" -ne 0 ]; then
+            exit "$code"
+          fi
       - name: Commit refreshed dashboard back to repo   # git 으로 봐도 최신 유지
         run: |
           git config user.name  "github-actions[bot]"
@@ -52,7 +64,7 @@ jobs:
           cp pipeline/report.html _site/index.html
           cp IMG_2127.PNG IMG_2129.PNG IMG_2130.PNG _site/ 2>/dev/null || true
           sed -i 's#\.\./IMG_#IMG_#g' _site/index.html
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 
@@ -64,4 +76,13 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
+
+  notify:                 # 배포는 끝났지만 누락된 데이터가 있으면 실패로 표시해 메일 알림을 받는다
+    needs: [build, deploy]
+    if: needs.build.outputs.degraded == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::대시보드는 배포됐지만 일부 보조 데이터가 빠졌습니다. build 작업의 로그를 확인하세요."
+          exit 1
