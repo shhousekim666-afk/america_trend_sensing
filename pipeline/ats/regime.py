@@ -353,6 +353,44 @@ def explain_current() -> dict:
     }
 
 
+def switch_conditions(explain: dict, indicators: list[dict]) -> dict:
+    """지표 방향이 지금과 반대로 돌면 최신 신호가 어떻게 바뀌는지.
+
+    한 개만 바뀌어도 신호가 달라지는 지표(single)를 찾고, 없으면 두 개 조합(pairs)을 본다.
+    게이트(금리차 역전·낮은 실업률)는 현재 레벨 그대로 적용한다."""
+    cfg = {i["id"]: i for i in indicators}
+    items = [p for p in explain["per"] if p["weight"] > 0]
+    den = {a: sum(p["weight"] for p in items if p["axis"] == a) for a in AXES}
+
+    def flipped(p):
+        """(새 방향, 축 DI 변화). 방향이 0(횡보)이면 현재 판정에 불리한 쪽(수축)으로 본다."""
+        ind = cfg[p["id"]]
+        new = -p["raw_dir"] if p["raw_dir"] else (1 if p["invert"] else -1)
+
+        def eff(raw):
+            e = float(-raw if p["invert"] else raw)
+            if ind.get("gate_inverted_curve") and p["cur"] < 0:
+                e = min(e, 0.0)
+            low = ind.get("gate_low_unemployment")
+            if low is not None and p["cur"] < low and e < 0:
+                e *= 0.5
+            return e
+        return new, (eff(new) - eff(p["raw_dir"])) * p["weight"] / den[p["axis"]]
+    moves = [(p, *flipped(p)) for p in items]
+
+    def outcome(ms):
+        di = dict(explain["di"])
+        for p, _, d in ms:
+            di[p["axis"]] += d
+        regime, conf, _, _ = _match(*(di[a] for a in AXES))
+        return None if regime == explain["regime"] else {
+            "items": [{"name": p["name"], "new_dir": new} for p, new, _ in ms],
+            "regime": regime, "regime_kr": KOR[regime], "confidence": conf}
+    single = [o for m in moves if (o := outcome([m]))]
+    pairs = [] if single else [o for i, a in enumerate(moves) for b in moves[i + 1:] if (o := outcome([a, b]))]
+    return {"single": single, "pairs": pairs, "total": len(items)}
+
+
 # axis 한글 (report 와 공유)
 AXIS_KR = {"leading": "선행", "coincident": "동행", "lagging": "후행"}
 

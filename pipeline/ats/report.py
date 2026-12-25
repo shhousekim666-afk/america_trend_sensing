@@ -20,7 +20,7 @@ from .config import ROOT_DIR, load_indicators, load_universe
 from .db import SessionLocal
 from .models import (IndicatorMeta, MacroSeries, MarketPrice, Recommendation,
                      RegimeSnapshot, SP500Constituent, TEHeadline)
-from .regime import KOR, _load_monthly, current_regime, evaluate, explain_current, provisional_tail
+from .regime import KOR, _load_monthly, current_regime, evaluate, explain_current, provisional_tail, switch_conditions
 from .macro_risk import CPI_HIGH, RATE_JUMP, current_risk, evidence
 from .pit import run_pit
 from .strategy import backtest_strategy
@@ -182,6 +182,8 @@ def _gather():
     sectors = [{"symbol": k, "name": uni["sector_etfs"].get(k, ""), "mom": v}
                for k, v in sorted(sec_mom.items(), key=lambda x: x[1], reverse=True)]
     explain = explain_current()
+    if explain:
+        explain["switch"] = switch_conditions(explain, cfg["indicators"])
     # NBER 정답 데이터가 일시적으로 unavailable해도 전략 백테스트는 계속 표시한다.
     try:
         nber = evaluate()
@@ -288,6 +290,86 @@ def _headline_perf(valid):
   <p class="prose" style="margin:0 0 8px"><b>{_verdict(b, spy)}</b></p>
   <div class="tbl-wrap"><table><tr><th>기준</th><th>연수익률</th><th>최대낙폭</th><th>Sharpe</th></tr>{rows}</table></div>
   <p class="note" style="margin-bottom:0">경제지표는 발표가 늦고 나중에 수정됩니다. 그때 실제로 알 수 있던 값만 쓴 결과가 현실에 가깝습니다. 거래비용 편도 0.3% 반영, 세금·환율 미반영. 과거 성과는 미래를 보장하지 않습니다.</p>
+</div>"""
+
+
+def _equity(uni, regime):
+    safe = set(uni.get("safe_assets", []))
+    return sum(w for s, w in uni["regime_index_basket"].get(regime, {}).items() if s not in safe)
+
+
+def _switch_card(explain, reg, uni):
+    """무엇이 바뀌면 최신 신호가 바뀌는가, 그리고 그게 이어지면 비중이 어떻게 되는가."""
+    sw = (explain or {}).get("switch")
+    if not sw:
+        return ""
+    cur = explain["regime_kr"]
+    found = sw["single"] or sw["pairs"]
+    if sw["single"]:
+        head = f"지표 {sw['total']}개 중 <b>{len(sw['single'])}개는 혼자 방향만 바뀌어도</b> 최신 신호가 ‘{cur}’에서 달라집니다."
+    elif sw["pairs"]:
+        head = f"지표 하나로는 바뀌지 않습니다. <b>두 개가 함께 바뀌면</b> ‘{cur}’에서 달라지는 조합이 {len(sw['pairs'])}가지 있습니다."
+    else:
+        head = f"지표 한두 개가 바뀌어도 최신 신호는 ‘{cur}’ 그대로입니다."
+    groups = defaultdict(list)
+    for o in found:
+        groups[o["regime"]].append(" + ".join(
+            f"{i['name']} {'상승' if i['new_dir'] > 0 else '하락'}" for i in o["items"]))
+    alloc = reg["alloc_regime"]
+    rows = ""
+    for r in ("recovery", "growth", "slowdown", "recession", "transition"):
+        if r not in groups:
+            continue
+        names = groups[r]
+        cap = 8 if sw["single"] else 3
+        shown = "<br>".join(names[:cap]) + (f"<br><span class='sub'>외 {len(names) - cap}가지</span>" if len(names) > cap else "")
+        need = 2 if r == "recession" else 3
+        now, then = _equity(uni, alloc), _equity(uni, r)
+        effect = ("지금 비중 유지" if r == alloc else
+                  f"{need}개월 이어지면 주식 {now}% → {then}%" if now != then else
+                  f"{need}개월 이어지면 주식 {now}% 그대로, 구성만 변경")
+        rows += (f"<tr><td>{shown}</td><td style='color:{REGIME_COLOR[r]};font-weight:700;white-space:nowrap'>{KOR[r]}</td>"
+                 f"<td>{effect}</td></tr>")
+    table = (f"<div class='tbl-wrap'><table><tr><th>추세가 이렇게 바뀌면</th><th>최신 신호</th><th>비중</th></tr>{rows}</table></div>"
+             if rows else "")
+    return f"""
+<div class="card" style="margin-top:16px">
+  <h4>무엇이 바뀌면 판정이 바뀌나</h4>
+  <p class="prose" style="margin:0 0 8px">{head}</p>
+  {table}
+  <p class="note" style="margin-bottom:0">다른 지표는 지금 그대로라고 가정한 계산이며 예측이 아닙니다. 상승·하락은 하루 등락이 아니라 판정에 쓰는 3~12개월 추세의 방향입니다.</p>
+</div>"""
+
+
+def _dca_card(valid):
+    """매달 적립하는 사람을 위한 첫 화면 답 — 결론은 수치에서 도출."""
+    pit = ((valid or {}).get("pit") or {}).get("pit_dca") or {}
+    rev = ((valid or {}).get("strategy") or {}).get("dca") or {}
+    src, basis = (pit, "발표 당시 데이터") if pit.get("rows") else (rev, "나중에 수정된 데이터, 낙관적")
+    by = {r["key"]: r for r in src.get("rows", [])}
+    spy, b, mix = by.get("benchmark"), by.get("basket"), by.get("qqq_gld")
+    if not spy or not b:
+        return ""
+    worse = b["multiple"] < spy["multiple"]
+    msg = ("매달 같은 금액을 넣는다면, 국면에 따라 비중을 바꾸는 것보다 <b>SPY를 꾸준히 사는 쪽이 과거 결과가 나았습니다.</b>"
+           if worse else "매달 같은 금액을 넣어도, 과거에는 국면에 따라 비중을 바꾼 쪽이 SPY만 산 것보다 나았습니다.")
+    roll = src.get("rolling") or {}
+    if roll:
+        w, n = roll["wins"], roll["windows"]
+        msg += (f" 시작 시점을 바꿔 {roll['years']}년씩 적립한 {n}번 중 공격형이 SPY를 앞선 것은 {w['basket']}번입니다.")
+
+    def row(label, r):
+        irr = f"{r['irr']*100:.1f}%" if r.get("irr") is not None else "—"
+        return f"<tr><td>{label}</td><td>{r['multiple']:.1f}배</td><td>{irr}</td><td>{r['mdd']*100:.0f}%</td></tr>"
+    rows = row("SPY만 적립", spy) + row(f"공격형(국면 따라 변경) <span class='sub'>{basis}</span>", b)
+    if mix:
+        rows += row("QQQ 75% + 금 25%", mix)
+    return f"""
+<div class="card" style="margin-top:16px">
+  <h4>매달 적립한다면</h4>
+  <p class="prose" style="margin:0 0 8px">{msg}</p>
+  <div class="tbl-wrap"><table><tr><th>2006년부터 매달 적립</th><th>납입액 대비</th><th>연환산</th><th>평가액 최대낙폭</th></tr>{rows}</table></div>
+  <p class="note" style="margin-bottom:0">QQQ와 금은 이 기간에 유난히 많이 오른 자산이라, 결과를 알고 고른 셈입니다. 앞으로도 앞선다고 기대할 근거로 쓰지 마세요. 세금·환율 미반영. 자세한 비교는 검증 탭에 있습니다.</p>
 </div>"""
 
 
@@ -747,10 +829,10 @@ def _validation_tab(valid, reg=None, uni=None):
         n_mo = len(dca.get("curves", {}).get("dates", []))
         drows = ""
         for r in dca["rows"]:
-            hi = r["key"] == "qqq_gld"  # 추천(금쿠션)
-            cls = ' style="color:#a855f7;font-weight:700"' if hi else ""
+            hi = r["key"] == "benchmark"  # 비교 기준
+            cls = ' style="color:#22c55e;font-weight:700"' if hi else ""
             irr = f'{r["irr"]*100:.1f}%' if r.get("irr") is not None else "-"
-            drows += (f'<tr{cls}><td>{r["label"]}{" ★추천" if hi else ""}</td>'
+            drows += (f'<tr{cls}><td>{r["label"]}{" (비교 기준)" if hi else ""}</td>'
                       f'<td>{r["multiple"]}x</td><td>{irr}</td><td>{r["mdd"]*100:.0f}%</td></tr>')
         dca_html = (
             f'<div class="card"><h4>💰 적립식(매달 정액 납입) 백테스트 — {n_mo//12}년 {n_mo%12}개월</h4>'
@@ -762,8 +844,8 @@ def _validation_tab(valid, reg=None, uni=None):
             f'<p class="cap" style="margin-top:10px"><b>① 적립식엔 국면 타이밍이 안 맞는다.</b> 공격형·균형형이 단순 적립보다 못하다 — '
             f'적립금은 자금이 나중에 쌓이고 <b>폭락장이 곧 싸게 사는 기회</b>인데 국면 방어가 그때 주식을 줄여 기회를 놓치고, '
             f'거시 신호도 느려(2022 낙폭을 늦게 인식) 평가액 MDD를 못 줄인다. '
-            f'<b>② 그래서 "QQQ를 안 팔되 금(GLD)으로 낙폭만 쿠션"이 최선.</b> '
-            f'<b>QQQ75/GLD25</b>는 QQQ 수익의 ~90%를 유지하면서 낙폭은 QQQ(-32%)·공격형(-27%)보다 낮은 -26%. '
+            f'<b>② QQQ에 금을 섞은 방식은 과거에 결과가 좋았지만 추천은 아니다.</b> '
+            f'QQQ와 금 모두 이 기간에 유난히 강했던 자산이라, 결과를 알고 고른 조합에 가깝다. '
             f'금은 위기(2008·2022)에 올라 QQQ를 안 팔고도 방어가 된다(채권 TLT은 2022 동반폭락으로 실패).</p>'
             f'<p class="note" style="margin-top:8px">⚠ <b>금에 대한 정직한 한계:</b> 2006~2026은 저금리·QE·달러약세로 <b>금에 유리한 레짐</b>이었다. '
             f'2013~2018 금 약세기엔 QQQ75/GLD25가 QQQ 단순적립보다 <b>수익이 낮았다</b>(낙폭 방어는 유지). '
@@ -1037,6 +1119,8 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
   {_headline_perf(valid)}
 </div>
 {_risk_card(risk, valid.get("risk_evidence"))}
+{_switch_card(explain, reg, uni)}
+{_dca_card(valid)}
 
 <h2>최신 신호의 판정 근거 (왜 {reg.get('regime_kr')}인가)</h2>
 {_basis_panel(explain, reg)}
@@ -1141,7 +1225,7 @@ const DCA={json.dumps(dca_curves)};
 if(DCA.dates&&document.getElementById('dcaChart')){{new Chart(dcaChart,{{type:'line',data:{{labels:DCA.dates,datasets:[
   {{label:'총 납입액(원금)',data:DCA.paid,borderColor:'#6b7280',borderWidth:1.4,borderDash:[5,4],pointRadius:0}},
   {{label:'QQQ 적립',data:DCA.qqq_bh,borderColor:'#f59e0b',borderWidth:2.2,pointRadius:0,tension:.2}},
-  {{label:'QQQ75/GLD25 적립(추천)',data:DCA.qqq_gld,borderColor:'#a855f7',borderWidth:2.4,pointRadius:0,tension:.2}},
+  {{label:'QQQ75/GLD25 적립',data:DCA.qqq_gld,borderColor:'#a855f7',borderWidth:2.4,pointRadius:0,tension:.2}},
   {{label:'SPY 적립',data:DCA.benchmark,borderColor:'#22c55e',borderWidth:1.6,pointRadius:0,tension:.2}},
   {{label:'공격형 적립',data:DCA.basket,borderColor:'#6b7280',borderWidth:1.3,pointRadius:0,tension:.2}},
   {{label:'균형형 적립',data:DCA.basket_bal,borderColor:'#475569',borderWidth:1.1,pointRadius:0,tension:.2}}]}},

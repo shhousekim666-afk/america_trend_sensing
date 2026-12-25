@@ -442,13 +442,41 @@ def _dca_constmix(rets, idx, weights, contrib=1.0, cost=COST):
     return _dca_metrics(vals, paids, contrib)
 
 
+ROLL_YEARS = 10
+
+
+def _dca_rolling(rets, idx, regime_s, basket, years=ROLL_YEARS, step=3):
+    """시작 시점을 step 개월씩 옮겨 years 년씩 적립한 결과를 SPY 적립과 비교.
+
+    전체 기간 한 번의 결과는 시작·종료 시점 운에 좌우되므로 '몇 번 중 몇 번 나았나'를 본다."""
+    idx = [t for t in idx if rets.index.get_loc(t) >= 11]
+    n = years * 12
+
+    def single(sym, ix):
+        r = rets[sym].reindex(ix).fillna(0.0) if sym in rets.columns else [0.0] * len(ix)
+        return _dca_single(list(r))
+    mult = {"benchmark": [], "qqq_gld": [], "basket": []}
+    for i in range(0, len(idx) - n + 1, step):
+        ix = idx[i:i + n]
+        for key, d in (("benchmark", single("SPY", ix)),
+                       ("qqq_gld", _dca_constmix(rets, ix, {"QQQ": 0.75, "GLD": 0.25})),
+                       ("basket", _dca_basket(rets, ix, regime_s, basket))):
+            mult[key].append(d["multiple"] if d else float("nan"))
+    total = len(mult["benchmark"])
+    if not total:
+        return {}
+    wins = {k: sum(a > b for a, b in zip(v, mult["benchmark"])) for k, v in mult.items() if k != "benchmark"}
+    return {"years": years, "windows": total, "wins": wins,
+            "median": {k: round(float(np.median(v)), 2) for k, v in mult.items()}}
+
+
 def _build_dca(raw_curves, rets, idx, regime_s, baskets):
     """적립식 비교: 공격형·균형형은 현실적 국면전환 적립(_dca_basket),
     SPY·QQQ는 단일자산 단순 적립(_dca_single), QQQ/GLD는 상수혼합(_dca_constmix)."""
     rows, curves = [], {}
     plan = [
-        ("qqq_bh", "QQQ 적립(최고수익)", lambda: _dca_single(_monthly_rets_from_curve(raw_curves["qqq_bh"]))),
-        ("qqq_gld", "QQQ75/GLD25 적립(금쿠션)", lambda: _dca_constmix(rets, idx, {"QQQ": 0.75, "GLD": 0.25})),
+        ("qqq_bh", "QQQ 적립", lambda: _dca_single(_monthly_rets_from_curve(raw_curves["qqq_bh"]))),
+        ("qqq_gld", "QQQ75/GLD25 적립", lambda: _dca_constmix(rets, idx, {"QQQ": 0.75, "GLD": 0.25})),
         ("benchmark", "SPY 적립", lambda: _dca_single(_monthly_rets_from_curve(raw_curves["benchmark"]))),
         ("basket", "공격형 적립(국면)", lambda: _dca_basket(rets, idx, regime_s, baskets["basket"])),
         ("basket_bal", "균형형 적립(국면)", lambda: _dca_basket(rets, idx, regime_s, baskets["basket_bal"])),
@@ -463,4 +491,5 @@ def _build_dca(raw_curves, rets, idx, regime_s, baskets):
         if "paid" not in curves:
             curves["paid"] = [round(v, 2) for v in d["paids"]]
             curves["dates"] = [t.date().isoformat() for t, _ in raw_curves["benchmark"]]
-    return {"rows": rows, "curves": curves}
+    return {"rows": rows, "curves": curves,
+            "rolling": _dca_rolling(rets, idx, regime_s, baskets["basket"])}

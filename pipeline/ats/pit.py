@@ -109,12 +109,15 @@ def run_pit(start: str = "2006-01-01") -> dict:
     rev = build_pit_hist(start=start, use_vintage=False)
     if pit.empty or rev.empty:
         return {"error": "PIT 재구성 실패(vintage 데이터 없음)"}
+    pit_bt = backtest_strategy(start=start, hist=pit)
+    pit_dca = pit_bt.get("dca", {})
     return {
         "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "pit_months": int(len(pit)),
         "rev_months": int(len(rev)),
         "pit_eval": evaluate(hist=pit),
         "rev_eval": evaluate(hist=rev),
-        "pit_strategy": _bt_summary(backtest_strategy(start=start, hist=pit)),
+        "pit_strategy": _bt_summary(pit_bt),
+        "pit_dca": {"rows": pit_dca.get("rows", []), "rolling": pit_dca.get("rolling", {})},
         "rev_strategy": _bt_summary(backtest_strategy(start=start, hist=rev)),
     }
