@@ -20,7 +20,8 @@ from .config import ROOT_DIR, load_indicators, load_universe
 from .db import SessionLocal
 from .models import (IndicatorMeta, MacroSeries, MarketPrice, Recommendation,
                      RegimeSnapshot, SP500Constituent, TEHeadline)
-from .regime import KOR, current_regime, evaluate, explain_current, provisional_tail
+from .regime import KOR, _load_monthly, current_regime, evaluate, explain_current, provisional_tail
+from .macro_risk import CPI_HIGH, RATE_JUMP, current_risk, evidence
 from .pit import run_pit
 from .strategy import backtest_strategy
 
@@ -195,6 +196,10 @@ def _gather():
     except Exception as exc:
         pit = {"error": f"PIT 검증 실행 실패: {type(exc).__name__}"}
     valid = {"nber": nber, "strategy": strategy, "pit": pit}
+    with SessionLocal() as s3:
+        monthly = _load_monthly(s3)
+    reg["macro_risk"] = current_risk(monthly)
+    valid["risk_evidence"] = evidence(monthly, strategy.get("curves"))
     return reg, timeline, rec_by, te_list, sectors, indicators, uni, stocks_detail, explain, valid
 
 
@@ -283,6 +288,78 @@ def _headline_perf(valid):
   <p class="prose" style="margin:0 0 8px"><b>{_verdict(b, spy)}</b></p>
   <div class="tbl-wrap"><table><tr><th>기준</th><th>연수익률</th><th>최대낙폭</th><th>Sharpe</th></tr>{rows}</table></div>
   <p class="note" style="margin-bottom:0">경제지표는 발표가 늦고 나중에 수정됩니다. 그때 실제로 알 수 있던 값만 쓴 결과가 현실에 가깝습니다. 거래비용 편도 0.3% 반영, 세금·환율 미반영. 과거 성과는 미래를 보장하지 않습니다.</p>
+</div>"""
+
+
+RISK_COLOR = {"warn": "#ef4444", "watch": "#f59e0b", "ok": "#22c55e", "unknown": "#9ca3af"}
+
+
+def _signed(x):
+    """부호 있는 %. 반올림해 0이면 부호를 떼어 -0.0% 를 막는다."""
+    v = round(x * 100, 1)
+    return f"{v:+.1f}%" if v else "0.0%"
+
+
+def _risk_facts(risk):
+    """경고 판단에 쓴 실제 값 — 물가와 금리."""
+    if risk["cpi"] is None:
+        cpi = "물가 데이터를 가져오지 못했습니다."
+    else:
+        move = "6개월 전보다 높음" if risk["cpi_up"] else "6개월 전보다 높지 않음"
+        cpi = f"소비자물가 {risk['cpi_month']}월 전년 대비 <b>{risk['cpi']:.1f}%</b> (6개월 전 {risk['cpi_prev']:.1f}%, {move})"
+    if risk["t10"] is None:
+        rate = "10년물 국채금리 데이터를 가져오지 못했습니다."
+    else:
+        rate = (f"10년물 국채금리 <b>{risk['t10']:.2f}%</b> (1년 전 대비 {risk['t10_chg']:+.2f}%p"
+                f"{', 급등' if risk['rate_jump'] else ''})")
+    return cpi, rate
+
+
+def _risk_card(risk, rows):
+    """첫 화면의 물가·금리 위험 카드."""
+    level, c = risk["level"], RISK_COLOR[risk["level"]]
+    cpi, rate = _risk_facts(risk)
+    if level == "warn":
+        msg = "물가가 높고 더 오르는 중입니다. 과거 이런 때 주식의 이후 1년 성과가 평소보다 나빴습니다."
+    elif level == "watch":
+        why = []
+        if risk["cpi_high"]:
+            why.append("물가가 높지만 6개월 전보다 더 오르지는 않았습니다")
+        if risk["rate_jump"]:
+            why.append("장기금리가 1년 새 크게 올랐습니다")
+        msg = ". ".join(why) + ". 물가가 다시 오르면 경고로 바뀝니다."
+    elif level == "ok":
+        msg = "물가와 금리 모두 경고 기준에 들지 않습니다."
+    else:
+        msg = "데이터가 부족해 판단하지 않습니다. 정상이라는 뜻이 아닙니다."
+    by = {x["key"]: x for x in rows or []}
+    w, o = (by.get(k, {}).get("spx") for k in ("warn", "other"))
+    hist = (f" 2000년 이후 물가 경고가 켜진 뒤 1년간 S&amp;P500은 평균 {_signed(w['mean'])}, "
+            f"그 밖의 때는 {_signed(o['mean'])}였습니다." if w and o else "")
+    return f"""
+<div class="card" style="border-color:{c};margin-top:16px">
+  <h4>물가·금리 위험 <span style="color:{c}">· {risk['label']}</span></h4>
+  <p class="prose" style="margin:0 0 6px">{msg}</p>
+  <p class="cap" style="margin:0">{cpi}<br>{rate}</p>
+  <p class="note" style="margin-bottom:0">경고 기준: 물가 {CPI_HIGH:g}% 이상이면서 6개월 전보다 높을 때. 금리는 1년 새 {RATE_JUMP:g}%p 이상 오르면 주의.{hist} <b>이 경고는 위 비중을 자동으로 바꾸지 않습니다.</b> 국면 판정이 물가 위험을 잡지 못해 따로 보여주는 신호입니다.</p>
+</div>"""
+
+
+def _risk_evidence_card(rows):
+    """검증 탭: 물가 경고가 실제로 쓸모 있었는지."""
+    if not rows:
+        return ""
+
+    def cell(d):
+        return (f"<td>{_signed(d['mean'])}</td><td>{d['loss']*100:.0f}%</td>" if d else "<td>—</td><td>—</td>")
+    name = {"warn": "물가 경고가 켜진 때", "other": "그 밖의 때"}
+    body = "".join(
+        f"<tr><td>{name[x['key']]}</td><td>{x['spx']['months'] if x['spx'] else 0}개월 · {x['episodes']}차례</td>"
+        f"{cell(x['spx'])}{cell(x['basket'])}</tr>" for x in rows)
+    return f"""
+<div class="card"><h4>물가 경고 검증 — 경고 뒤 1년은 어땠나 (2000~)</h4>
+  <div class="tbl-wrap"><table><tr><th>상태</th><th>기간</th><th>S&amp;P500 평균</th><th>손실 비율</th><th>공격형 평균</th><th>손실 비율</th></tr>{body}</table></div>
+  <p class="note" style="margin-bottom:0">매달 그 시점에 발표돼 있던 물가로 판정한 뒤 이후 12개월 수익률을 쟀습니다. S&amp;P500은 배당 제외, 공격형은 2006년 이후이며 나중에 수정된 데이터 기준입니다. 12개월 구간이 서로 겹치고 경고가 몇 시기에 몰려 있어, 확률이 아니라 경향으로만 보세요. 금리 급등은 과거에 그것만으로 이후 주식 성과가 나쁘지 않아 '경고'가 아닌 '주의'로만 표시합니다.</p>
 </div>"""
 
 
@@ -700,6 +777,7 @@ def _validation_tab(valid, reg=None, uni=None):
 {pit_card}
 {bt_html}
 {analysis_html}
+{_risk_evidence_card(valid.get("risk_evidence"))}
 {disclosure}
 {dca_html}
 {nber_html}
@@ -832,6 +910,7 @@ def build(out_path=None):
         f'<figure><figcaption>{cap}</figcaption><img src="{src}"/></figure>' for cap, src in imgs)
 
     trig = reg.get("recession_trigger", {})
+    risk = reg["macro_risk"]
     rc = REGIME_COLOR.get(_breg, "#666")
     sc = reg["scores"]
 
@@ -946,7 +1025,7 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
     <div><div class="meta">동행</div><b style="color:#22c55e">{sc['coincident']:+.2f}</b></div>
     <div><div class="meta">후행</div><b style="color:#f59e0b">{sc['lagging']:+.2f}</b></div>
   </div>
-  <div class="meta">침체 트리거: <span class="alert {'warn' if trig.get('alert') else 'ok'}">{'⚠ 경보' if trig.get('alert') else '정상'}</span><br>{trig.get('detail','')}</div>
+  <div class="meta">침체 트리거: <span class="alert {'warn' if trig.get('alert') else 'ok'}">{'⚠ 경보' if trig.get('alert') else '정상'}</span><br>{trig.get('detail','')}<br>물가·금리 위험: <span class="alert" style="color:{RISK_COLOR[risk['level']]}">{risk['label']}</span></div>
 </div>
 {freshness}
 
@@ -957,6 +1036,7 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
     {_portfolio(uni, _breg)}</div>
   {_headline_perf(valid)}
 </div>
+{_risk_card(risk, valid.get("risk_evidence"))}
 
 <h2>최신 신호의 판정 근거 (왜 {reg.get('regime_kr')}인가)</h2>
 {_basis_panel(explain, reg)}

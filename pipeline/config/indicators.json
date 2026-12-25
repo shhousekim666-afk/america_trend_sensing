@@ -225,6 +225,21 @@
       "note": "Sharpe 초과수익 계산용. 국면 DI에서 제외하고 DB에 저장해 실행 결과를 결정적으로 유지.",
       "min_valid": -5,
       "max_valid": 25
+    },
+    {
+      "id": "us10y",
+      "name": "미국 10년물 국채금리(물가·금리 위험 경고)",
+      "axis": "reference",
+      "source": "fred",
+      "series_id": "DGS10",
+      "freq": "daily",
+      "core": false,
+      "weight": 0.0,
+      "invert": false,
+      "transform": "level",
+      "note": "macro_risk 의 금리 급등(12개월 +1%p) 판정용. 국면 DI에는 쓰지 않음.",
+      "min_valid": -2,
+      "max_valid": 25
     }
   ],
   "_te_overlays_comment": "TE 페이지에서 현재값+예측치(Forecast)만 수집(과거 시계열은 indicators 의 FRED로). 사용자 지정 소스 ko.tradingeconomics.com. §2.3 침체 트리거(실업률 Previous/Forecast 대비)·PMI 50기준 확인에 사용.",
