@@ -11,6 +11,7 @@ import base64
 import json
 import re
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 from sqlalchemy import func, select
@@ -20,7 +21,7 @@ from .config import ROOT_DIR, load_indicators, load_universe
 from .db import SessionLocal
 from .models import (IndicatorMeta, MacroSeries, MarketPrice, Recommendation,
                      RegimeSnapshot, SP500Constituent, TEHeadline)
-from .regime import KOR, _load_monthly, current_regime, evaluate, explain_current, provisional_tail, switch_conditions
+from .regime import KOR, _load_monthly, classify_history, current_regime, evaluate, explain_current, provisional_tail, switch_conditions
 from .macro_risk import CPI_HIGH, RATE_JUMP, current_risk, evidence
 from .pit import run_pit
 from .strategy import backtest_strategy
@@ -35,7 +36,7 @@ def _rsi_chip(rsi):
     """RSI(14) 상시 표기 배지 — 강도별 색상. 제외는 안 하되 과열/모멘텀을 한눈에.
     ≥70 과매수(빨강)·55~70 강세(초록)·45~55 중립(회색)·<45 약세(파랑). 단타 참고용."""
     if rsi is None:
-        return '<span class="rsi" style="color:#6b7280">–</span>'
+        return '<span class="rsi" style="color:#9ca3af">–</span>'
     if rsi >= 70:
         c, lab = "#ef4444", "과매수"
     elif rsi >= 55:
@@ -201,6 +202,13 @@ def _gather():
     with SessionLocal() as s3:
         monthly = _load_monthly(s3)
     reg["macro_risk"] = current_risk(monthly)
+    hy = monthly.get("hy_spread")
+    valid["hy_start"] = hy.first_valid_index().date().isoformat() if hy is not None else None
+    try:  # 선행축에서 주가를 뺀 재계산 — 추세추종 의존도 공시용
+        valid["no_price"] = backtest_strategy(
+            hist=classify_history({k: v for k, v in monthly.items() if k != "sp500"}))
+    except Exception as exc:
+        valid["no_price"] = {"error": type(exc).__name__}
     valid["risk_evidence"] = evidence(monthly, strategy.get("curves"))
     return reg, timeline, rec_by, te_list, sectors, indicators, uni, stocks_detail, explain, valid
 
@@ -222,7 +230,7 @@ def _heatmap(timeline, provisional=None):
             base = REGIME_COLOR.get(r, "#1f2937")
             if prov[y][m]:  # 잠정: 흐리게 + 점선 테두리 + '?' — 확정과 시각 구분
                 tds += (f'<td class="prov" style="background:{base}44;border:1px dashed {base}" '
-                        f'title="{KOR.get(r,"")} · 잠정(선행 나우캐스트, 동행·후행 미발표)">{SYM.get(r,"")}?</td>')
+                        f'title="{KOR.get(r,"")} · 잠정(진행 중인 달)">{SYM.get(r,"")}?</td>')
             else:
                 tds += (f'<td style="background:{base}" title="{KOR.get(r,"")}">{SYM.get(r,"")}</td>')
         body += f"<tr><td class='yr'>{y}</td>{tds}</tr>"
@@ -270,9 +278,29 @@ def _verdict(b, spy):
     return f"SPY 보유보다 수익률은 {ret}, 최대낙폭은 {dd}, 위험 대비 수익(Sharpe)은 {sh}."
 
 
+def _hy_note(hy_start, bt_start):
+    """신용스프레드 이력이 백테스트보다 짧으면 그 사실을 밝힌다."""
+    if not hy_start or not bt_start or hy_start[:7] <= bt_start[:7]:
+        return ""
+    y, m = int(hy_start[:4]), int(hy_start[5:7])
+    return (f"신용스프레드(HY)는 제공처가 최근 3년치만 공개해 {y}년 {m}월부터만 반영됐습니다. "
+            "그 전 성과는 이 지표 없이 판정한 결과입니다.")
+
+
+def _fixed_note(b, fixed):
+    """같은 평균 비중을 바꾸지 않았을 때와 비교 — 국면 전환이 값을 했는지."""
+    if not b or not fixed:
+        return ""
+    ret = "낮았고" if b["cagr"] < fixed["cagr"] else "높았고" if b["cagr"] > fixed["cagr"] else "같았고"
+    dd = "얕았습니다" if b["mdd"] > fixed["mdd"] else "깊었습니다" if b["mdd"] < fixed["mdd"] else "같았습니다"
+    return (f"같은 평균 비중(주식 {fixed['equity_pct']}%)을 바꾸지 않고 유지한 것보다 수익률은 {ret}, 최대낙폭은 {dd}. "
+            "평균 비중은 지나고 나서야 알 수 있는 값이라 참고용입니다.")
+
+
 def _headline_perf(valid):
     """발표 당시 데이터 기준 성과를 맨 앞에, 개정 데이터 백테스트는 참고로 병기."""
     b, spy = _pit_pair(valid)
+    fixed = (((valid or {}).get("pit") or {}).get("pit_strategy") or {}).get("fixed_mix")
     bt = (valid or {}).get("strategy") or {}
     rev = next((v for v in bt.get("variants", []) if v["key"] == "basket"), None)
 
@@ -283,13 +311,15 @@ def _headline_perf(valid):
                 f"<td>{d['mdd']*100:.0f}%</td><td>{d['sharpe']:.2f}</td></tr>")
     rows = (row("<b>공격형 — 발표 당시 데이터 기준</b>", b, " style='color:#f59e0b'")
             + row("SPY 보유", spy or bt.get("benchmark"))
-            + row("<span class='sub'>공격형 — 나중에 수정된 데이터 기준(낙관적, 참고)</span>", rev))
+            + (row(f"같은 평균 비중 고정 <span class='sub'>주식 {fixed['equity_pct']}%, 국면 무시</span>", fixed) if fixed else "")
+            + row("<span class='sub'>공격형 — 나중에 수정된 데이터 기준(참고)</span>", rev))
+    extra = " ".join(x for x in (_fixed_note(b, fixed), _hy_note((valid or {}).get("hy_start"), "2006-01-31")) if x)
     return f"""
 <div class="card" style="border-color:#f59e0b">
   <h4>이 비중을 따랐다면 — 과거 성과 {'(' + bt['period'] + ')' if bt.get('period') else ''}</h4>
-  <p class="prose" style="margin:0 0 8px"><b>{_verdict(b, spy)}</b></p>
+  <p class="prose" style="margin:0 0 8px"><b>{_verdict(b, spy)}</b> {extra}</p>
   <div class="tbl-wrap"><table><tr><th>기준</th><th>연수익률</th><th>최대낙폭</th><th>Sharpe</th></tr>{rows}</table></div>
-  <p class="note" style="margin-bottom:0">경제지표는 발표가 늦고 나중에 수정됩니다. 그때 실제로 알 수 있던 값만 쓴 결과가 현실에 가깝습니다. 거래비용 편도 0.3% 반영, 세금·환율 미반영. 과거 성과는 미래를 보장하지 않습니다.</p>
+  <p class="note" style="margin-bottom:0">경제지표는 발표가 늦고 나중에 수정됩니다. 그때 실제로 알 수 있던 값만 쓴 결과가 현실에 가깝습니다. 화면의 최신 신호와 같은 규칙으로 계산합니다. 거래비용 편도 0.3% 반영, 세금·환율 미반영. 과거 성과는 미래를 보장하지 않습니다.</p>
 </div>"""
 
 
@@ -345,7 +375,7 @@ def _dca_card(valid):
     """매달 적립하는 사람을 위한 첫 화면 답 — 결론은 수치에서 도출."""
     pit = ((valid or {}).get("pit") or {}).get("pit_dca") or {}
     rev = ((valid or {}).get("strategy") or {}).get("dca") or {}
-    src, basis = (pit, "발표 당시 데이터") if pit.get("rows") else (rev, "나중에 수정된 데이터, 낙관적")
+    src, basis = (pit, "발표 당시 데이터") if pit.get("rows") else (rev, "나중에 수정된 데이터")
     by = {r["key"]: r for r in src.get("rows", [])}
     spy, b, mix = by.get("benchmark"), by.get("basket"), by.get("qqq_gld")
     if not spy or not b:
@@ -445,13 +475,17 @@ def _risk_evidence_card(rows):
 </div>"""
 
 
+def _months_kr(n):
+    return f"월말 판정 {n}개월째" if n else "이번 달 처음, 월말 판정 전"
+
+
 def _allocation_note(reg):
     """확정 국면(비중)과 최신 신호가 다를 때의 안내."""
     alloc, sig = reg["alloc_regime_kr"], reg["regime_kr"]
     if not reg.get("pending"):
         return f"최신 지표도 확정 국면과 같은 ‘{alloc}’입니다."
     return (f"최신 지표는 <b style='color:#f59e0b'>‘{sig}’</b>입니다"
-            f"(월간 지표 기준 {reg['signal_months']}개월째). {reg['confirm_months']}개월 이어지기 전까지 "
+            f"({_months_kr(reg['signal_months'])}). {reg['confirm_months']}개월 이어지기 전까지 "
             f"비중은 백테스트와 똑같이 <b>{alloc}</b> 기준을 유지합니다.")
 
 
@@ -483,13 +517,13 @@ def _indicator_cards(indicators, eff_by_id):
             badge = (f'<span class="dirb" style="background:{ec}22;color:{ec};border-color:{ec}55">'
                      f'{DIR_ARROW.get(eff,"")} {EFFECT_KR.get(eff,"")}</span>')
             te_img = (f'<details class="teimg"><summary>TE 원본 차트</summary>'
-                      f'<img src="data:image/png;base64,{ind["te_b64"]}"/></details>') if ind.get("te_b64") else ""
+                      f'<img src="data:image/png;base64,{ind["te_b64"]}" alt="{ind["name"]} Trading Economics 원본 차트" loading="lazy"/></details>') if ind.get("te_b64") else ""
             html += (
                 f'<div class="card"><div class="ihead">'
                 f'<b>{ind["name"]}</b><span class="badge" style="background:{col}33;color:{col}">{ind["axis_kr"]}</span></div>'
                 f'<div class="icur">현재 <b>{ind["cur"]}{ind.get("unit","")}</b> {badge} '
                 f'<span class="sub">· 관측일 {ind.get("latest_obs", "—")}</span></div>'
-                f'<canvas id="c_{ind["id"]}" height="120"></canvas>'
+                f'{_canvas("c_" + ind["id"], ind["name"] + " 최근 10년 추이. 현재 " + str(ind["cur"]) + ind.get("unit", ""), "small")}'
                 f'<p class="iexp">{ind["explain"]}<span style="color:{ec}"> ▶ 지금: 값 {DIR_KR.get(e.get("raw_dir",0),"")} → {EFFECT_KR.get(eff,"")}{inv}</span></p>'
                 f'{te_img}</div>'
             )
@@ -548,7 +582,7 @@ def _basis_panel(explain, reg):
         chips = ""
         for p in items:
             ec = EFFECT_COL[p["effect"]]
-            gate = ' <span style="color:#6b7280">게이트</span>' if p.get("gated") else ""
+            gate = ' <span style="color:#9ca3af">게이트</span>' if p.get("gated") else ""
             chips += (f'<span class="chip" style="border-color:{ec}55">'
                       f'{p["name"]} <b style="color:{ec}">{DIR_ARROW[p["effect"]]}</b>{gate}</span>')
         axis_blocks += (
@@ -773,6 +807,23 @@ def _pit_card(pit):
 <p class="cap" style="margin-top:8px">PIT 결과는 발표 지연과 개정의 영향을 포함합니다. 수익·위험은 과거 결과이며 미래를 보장하지 않습니다.</p></div>'''
 
 
+def _disclosure(bt, no_price):
+    """주가를 선행지표로 쓰는 순환성 공시 — 수치는 매번 다시 계산."""
+    def basket(d):
+        return next((v for v in (d or {}).get("variants", []) if v["key"] == "basket"), None)
+    a, b = basket(bt), basket(no_price)
+    if not a or not b:
+        return ""
+
+    def f(x):
+        return f"연 {x['cagr']*100:.1f}% / 최대낙폭 {x['mdd']*100:.0f}% / Sharpe {x['sharpe']:.2f}"
+    return (
+        '<div class="card" style="border-color:#f59e0b55"><h4>⚠ 주가를 신호로 쓰는 데 따른 한계</h4>'
+        '<p class="cap" style="margin:0">선행축에 S&P500 주가가 들어 있어 "주가가 오르면 회복·성장 판정, 그래서 주식을 산다"는 순환이 일부 있습니다. '
+        f'주가를 빼고 다시 계산하면 공격형은 <b>{f(b)}</b>, 넣었을 때는 <b>{f(a)}</b>입니다(나중에 수정된 데이터 기준). '
+        '이 도구를 "경기 예측력"으로 과신하지 마세요.</p></div>')
+
+
 def _validation_tab(valid, reg=None, uni=None):
     """검증 탭: NBER 정량검증 + 전략 백테스트(자산곡선·지표)."""
     nber = valid.get("nber", {})
@@ -783,7 +834,7 @@ def _validation_tab(valid, reg=None, uni=None):
             f"{e['nber']} {'미포착' if e['delta_m'] is None else (str(e['delta_m'])+'M')}"
             for e in nber["lead_lag"])
         nber_html = (
-            f'<div class="card"><h4>NBER 침체 대비 정량검증</h4>'
+            f'<div class="card"><h4>NBER 침체 대비 정량검증 (2000~, 나중에 수정된 데이터 기준)</h4>'
             f'<div class="kpi"><span>Precision</span><b>{nber["precision"]}</b>'
             f'<span>Recall</span><b>{nber["recall"]}</b><span>F1</span><b>{nber["f1"]}</b></div>'
             f'<p class="cap">휘프소율 raw {nber["whipsaw_raw"]} → 평활 {nber["whipsaw_smoothed"]} · '
@@ -806,19 +857,13 @@ def _validation_tab(valid, reg=None, uni=None):
         for s in sorted(bt["variants"], key=lambda x: x["sharpe"], reverse=True):
             rows += row(s, "best" if s["key"] == bt["best"] else "")
         bt_html = (
-            f'<div class="card"><h4>참고: 나중에 수정된 데이터 기준 백테스트 — 실제보다 낙관적 ({bt["period"]})</h4>'
+            f'<div class="card"><h4>참고: 나중에 수정된 데이터 기준 백테스트 ({bt["period"]})</h4>'
             f'<div class="tbl-wrap"><table><tr><th>전략</th><th>CAGR</th><th>MDD</th><th>Sharpe</th><th>연회전</th></tr>{rows}</table></div>'
             f'<p class="cap">비용 편도 {bt["params"]["cost_oneway"]*100}%(스프레드·슬리피지 포함) · 추세필터 {bt["params"]["trend_filter"]} · '
             f'Sharpe는 무위험수익률(3M 국채, {bt["params"].get("risk_free", "")}) 차감한 초과수익 기준. '
             f'★=이 표(나중에 수정된 데이터 기준)에서 Sharpe가 가장 높은 전략. 결과는 실행 시점의 바스켓·가격·금리 데이터로 계산됩니다.</p>'
-            f'<canvas id="btChart" height="80"></canvas></div>')
-    disclosure = (
-        '<div class="card" style="border-color:#f59e0b55"><h4>⚠ 백테스트 수익의 출처</h4>'
-        '<p class="cap" style="margin:0">나중에 수정된 데이터에서 보이는 초과수익의 <b>상당 부분은 순수 매크로가 아니라 가격 추세추종에서 나온다.</b> '
-        '선행축에 S&P500 주가가 포함돼 "주가↑→회복/성장 판정→주식↑"의 일부 순환이 있다. '
-        '검증(가격 선행지표를 빼고 재백테스트, 2026-06): 공격형이 <b>9.6% / -44% / 0.57</b>로 떨어져 <b>SPY에 진다</b>. '
-        '즉 엣지의 약 절반은 트렌드팔로잉 성격이며 순수 매크로 알파는 제한적이다. '
-        '주가는 정당한 선행지표지만(모든 인베스트먼트 클락이 시장신호 사용), 이 도구의 우위를 "매크로 예측력"으로 과신하면 안 된다.</p></div>')
+            f'{_canvas("btChart", "전략별 누적 자산 추이. 최종 성과는 위 표와 같음")}</div>')
+    disclosure = _disclosure(bt, valid.get("no_price"))
 
     pit_card = _pit_card(valid.get("pit", {}))
 
@@ -840,7 +885,7 @@ def _validation_tab(valid, reg=None, uni=None):
             f'<b>QQQ75/GLD25</b>는 금 25%를 섞어 매월 리밸런싱, <b>공격형·균형형</b>은 국면 전환 시에만 기존분 교체(겹치는 자산 유지)+신규는 현재 국면 매입. '
             f'수익배수=최종평가액÷총납입, IRR=납입시점 반영 연환산(money-weighted), MDD=평가액 최대낙폭.</p>'
             f'<div class="tbl-wrap"><table><tr><th>전략</th><th>수익배수</th><th>연환산 IRR</th><th>평가액 MDD</th></tr>{drows}</table></div>'
-            f'<canvas id="dcaChart" height="80"></canvas>'
+            f'{_canvas("dcaChart", "적립 방식별 평가액 추이. 최종 결과는 위 표와 같음")}'
             f'<p class="cap" style="margin-top:10px"><b>① 적립식엔 국면 타이밍이 안 맞는다.</b> 공격형·균형형이 단순 적립보다 못하다 — '
             f'적립금은 자금이 나중에 쌓이고 <b>폭락장이 곧 싸게 사는 기회</b>인데 국면 방어가 그때 주식을 줄여 기회를 놓치고, '
             f'거시 신호도 느려(2022 낙폭을 늦게 인식) 평가액 MDD를 못 줄인다. '
@@ -893,6 +938,35 @@ def _data_freshness():
     return mac_kr, prc_kr, oldest.isoformat() if oldest else "—"
 
 
+STALE_DAYS = 9  # 매주 월요일 갱신 + GitHub 예약 지연 여유
+
+
+def _stale_banner(built):
+    """갱신이 멈추면 페이지도 그대로라, 보는 시점에 브라우저가 생성 시각을 확인해 띄운다."""
+    kst = datetime.fromisoformat(built).astimezone(timezone(timedelta(hours=9)))
+    return (f'<div id="stale" class="stale" role="alert" hidden data-built="{built}" data-days="{STALE_DAYS}">'
+            f'⚠ <b>자동 갱신이 멈춘 것 같습니다.</b> 이 화면은 {kst:%Y-%m-%d %H:%M}(한국 시간)에 만들어진 뒤 '
+            '<span id="staleDays"></span>일째 그대로입니다. 지금 판단에 쓰지 마세요.</div>')
+
+
+TABS = [("dash", "① 대시보드", ""), ("ind", "② 지표", "(선행·동행·후행)"), ("val", "③ 검증", "(백테스트)"),
+        ("ref", "④ 참고", "(섹터·종목)"), ("doc", "⑤ 설명", "")]
+
+
+def _tab_buttons():
+    out = ""
+    for i, (tid, name, long) in enumerate(TABS):
+        extra = f'<span class="tlong">{long}</span>' if long else ""
+        out += (f'<button type="button" role="tab" id="t_{tid}" class="tab-btn{" on" if i == 0 else ""}" data-t="{tid}" '
+                f'aria-controls="{tid}" aria-selected="{"true" if i == 0 else "false"}" tabindex="{0 if i == 0 else -1}">'
+                f'{name}{extra}</button>')
+    return f'<div class="tabs" role="tablist" aria-label="화면 선택">{out}</div>'
+
+
+def _canvas(cid, label, cls=""):
+    return f'<div class="chart {cls}"><canvas id="{cid}" role="img" aria-label="{label}"></canvas></div>'
+
+
 def build(out_path=None):
     (reg, timeline, rec_by, te_list, sectors, indicators,
      uni, stocks_detail, explain, valid) = _gather()
@@ -929,24 +1003,25 @@ def build(out_path=None):
                   'border-radius:20px;padding:1px 9px;font-weight:700;font-size:12px">⚠ 새 신호 확정 전</span>'
                   if reg.get("pending") else '<span style="color:#22c55e;font-weight:700">✓ 최신 신호와 일치</span>')
 
-    # 진행 중 월의 잠정 국면(선행 나우캐스트) — 히트맵에 '잠정'으로 표기
+    # 진행 중인 달의 잠정 국면 — 히트맵에 '잠정'으로 표기
     prov_tail = provisional_tail()
     if prov_tail:
         _pv = " · ".join(
             f"{int(p['d'][5:7])}월 {KOR.get(p['regime'],'')}?(선행 {p['L']:+.2f})" for p in prov_tail)
-        prov_note = (f'<p class="cap" style="margin-top:6px">🔶 <b>잠정 셀</b>(점선·흐림): '
-                     f'{_pv}. 선행축(주가·금리·심리)은 이미 값이 있으나 <b>동행·후행 월간(고용·생산·물가)이 '
-                     f'미발표</b>라, 동행·후행을 마지막 확정월 값으로 유지한 <b>선행 나우캐스트</b>입니다 — 확정 아님.</p>')
+        prov_note = (f'<p class="cap" style="margin-top:6px">🔶 <b>잠정 셀</b>(점선·흐림): {_pv}. 아직 끝나지 않은 달이라 '
+                     f'확정 개월 수에 넣지 않습니다. 새 발표가 없는 지표는 직전 방향을 유지합니다.</p>')
     else:
         prov_note = ""
 
     # 데이터 최신성(오해 방지): 국면은 월간 매크로 발표 주기에 묶임 / 시장가는 매주 갱신
     _mac_kr, _prc_kr, _oldest_core = _data_freshness()
+    built = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    _built_kst = datetime.now(timezone(timedelta(hours=9))).strftime("%m/%d %H:%M")
     freshness = (
         '<div class="fresh">📊 <b>월간 지표</b> {mac}까지 (FRED 최신 발표) · '
-        '<b>시장가격</b> {prc} 갱신 · <b>코어 입력 최저 관측일</b> {oldest}'
+        '<b>시장가격</b> {prc} 갱신 · <b>코어 입력 최저 관측일</b> {oldest} · <b>화면 생성</b> {built}'
         '<span class="mobhide"> · 국면 날짜는 월간 지표 발표 주기를 따릅니다</span></div>'
-    ).format(mac=_mac_kr, prc=_prc_kr, oldest=_oldest_core)
+    ).format(mac=_mac_kr, prc=_prc_kr, oldest=_oldest_core, built=_built_kst)
 
     # 영상 슬라이드 이미지 (상대경로 — 프로젝트 루트)
     imgs = [("경기 국면 판단 기준 + 4국면 흐름", "../IMG_2127.PNG"),
@@ -989,7 +1064,7 @@ def build(out_path=None):
         f'<div class="fc">예측(Forecast): {t["forecast"] or "없음"}</div></div>' for t in te_list)
 
     slide_imgs = "".join(
-        f'<figure><figcaption>{cap}</figcaption><img src="{src}"/></figure>' for cap, src in imgs)
+        f'<figure><figcaption>{cap}</figcaption><img src="{src}" alt="{cap}" loading="lazy"/></figure>' for cap, src in imgs)
 
     trig = reg.get("recession_trigger", {})
     risk = reg["macro_risk"]
@@ -1008,6 +1083,10 @@ body{{font-family:-apple-system,'Apple SD Gothic Neo',sans-serif;background:#0b0
 h1{{font-size:21px}} h2{{font-size:15px;color:#93c5fd;margin-top:30px;border-bottom:1px solid #1f2937;padding-bottom:6px}} h3{{font-size:14px}}
 .tabs{{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 8px}}
 .tab-btn{{background:#111827;border:1px solid #1f2937;color:#9ca3af;padding:9px 18px;border-radius:9px;cursor:pointer;font-size:14px;font-weight:600}}
+.tab-btn:hover{{color:#e5e7eb}} .tab-btn:focus-visible,summary:focus-visible{{outline:2px solid #93c5fd;outline-offset:2px}}
+.tab-btn{{font-family:inherit}}
+.stale{{background:#7f1d1d;border:1px solid #ef4444;color:#fff;border-radius:10px;padding:12px 16px;margin:8px 0;font-size:14px;line-height:1.6}} .stale[hidden]{{display:none}}
+.chart{{position:relative;height:300px}} .chart.small{{height:180px}}
 .tab-btn.on{{background:#1e3a5f;border-color:#3b82f6;color:#fff}}
 .tab{{display:none}} .tab.on{{display:block}}
 .banner{{background:linear-gradient(135deg,{rc}22,#111827);border:1px solid {rc};border-radius:14px;padding:20px 24px;display:flex;gap:28px;align-items:center;flex-wrap:wrap}}
@@ -1027,22 +1106,22 @@ h1{{font-size:21px}} h2{{font-size:15px;color:#93c5fd;margin-top:30px;border-bot
 .icur{{font-size:12px;color:#9ca3af;margin:4px 0}} .icur b{{color:#e5e7eb;font-size:15px}}
 .iexp{{font-size:12px;color:#9ca3af;line-height:1.6;margin:8px 0 0}}
 .rcard h4{{margin:0 0 10px}} .rrow{{font-size:12.5px;line-height:1.6;border-bottom:1px solid #1f2937;padding:5px 0;display:flex;gap:10px}}
-.rrow span:first-child{{color:#6b7280;min-width:70px;flex-shrink:0}} .rrow.alert{{color:#f59e0b}}
+.rrow span:first-child{{color:#9ca3af;min-width:70px;flex-shrink:0}} .rrow.alert{{color:#f59e0b}}
 table{{width:100%;border-collapse:collapse;font-size:13px}} th,td{{padding:6px 8px;text-align:left;border-bottom:1px solid #1f2937}}
 .sym{{font-weight:700;color:#93c5fd}}
-.sub{{color:#6b7280;font-size:12px}} .mtr{{color:#22c55e;font-size:12px;white-space:nowrap}}
+.sub{{color:#9ca3af;font-size:12px}} .mtr{{color:#22c55e;font-size:12px;white-space:nowrap}}
 .rsi{{display:inline-block;min-width:30px;text-align:center;font-size:12px;font-weight:700;border-radius:6px;padding:2px 6px}}
 .pf{{width:100%;border-collapse:collapse}} .pf td{{padding:5px 8px;font-size:13px;border-bottom:1px solid #161c28}}
 .pf td.wt{{text-align:right;font-weight:700;color:#e5e7eb;white-space:nowrap}}
 .pf th.grp{{text-align:left;font-size:11px;font-weight:700;padding:8px 8px 3px;letter-spacing:.3px}}
 .pf th.grp.core{{color:#93c5fd}} .pf th.grp.safe{{color:#9ca3af}}
-table.heat{{font-size:11px;text-align:center}} table.heat td,table.heat th{{border:1px solid #0b0f17;text-align:center;padding:3px 4px;color:#fff}}
+table.heat{{font-size:11px;text-align:center}} table.heat td,table.heat th{{border:1px solid #0b0f17;text-align:center;padding:3px 4px;color:#0b0f17;font-weight:600}} table.heat th,table.heat td.yr,table.heat td.prov{{color:#e5e7eb}}
 table.heat td.yr{{background:#111827;font-weight:700}}
 .lg{{margin-right:14px;font-size:12px}} .lg i{{display:inline-block;width:12px;height:12px;border-radius:2px;margin-right:4px;vertical-align:-1px}}
 figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f2937}} figcaption{{font-size:12px;color:#9ca3af;margin-bottom:6px}}
 .alert{{font-weight:600}} .ok{{color:#22c55e}} .warn{{color:#ef4444}}
 .prose{{font-size:13.5px;line-height:1.85;color:#cbd5e1}} .prose b{{color:#fff}} .prose li{{margin:4px 0}}
-.note{{font-size:12px;color:#6b7280;margin-top:6px}}
+.note{{font-size:12px;color:#9ca3af;margin-top:6px}}
 .cap{{font-size:12.5px;color:#9ca3af;margin:2px 0 12px;line-height:1.65}}
 .basis .axisrow{{padding:9px 0;border-bottom:1px solid #1f2937}}
 .axhd{{font-size:13px;font-weight:600;margin-bottom:7px}} .axhd b{{font-size:14px}}
@@ -1058,11 +1137,12 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
 .strack i{{position:absolute;left:0;top:0;height:100%;border-radius:5px}}
 .sval{{width:58px;text-align:right;font-weight:700;flex-shrink:0}}
 .kpi{{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin:8px 0}}
-.kpi span{{color:#6b7280;font-size:12px}} .kpi b{{font-size:20px;margin-right:14px}}
+.kpi span{{color:#9ca3af;font-size:12px}} .kpi b{{font-size:20px;margin-right:14px}}
 .teimg{{margin-top:8px}} .teimg summary{{cursor:pointer;font-size:12px;color:#93c5fd}}
 .teimg img{{width:100%;border:1px solid #1f2937;border-radius:8px;margin-top:8px;background:#fff}}
 .tbl-wrap{{overflow-x:auto;-webkit-overflow-scrolling:touch}}
 @media (max-width:640px){{
+  .chart{{height:260px}} .chart.small{{height:170px}}
   body{{padding:12px}}
   h1{{font-size:17px;line-height:1.4}} h2{{font-size:14px;margin-top:22px}}
   .banner{{padding:15px 16px;gap:14px}} .banner .rg{{font-size:26px}}
@@ -1088,17 +1168,12 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
   figure img{{border-radius:6px}}
 }}
 </style></head><body>
-<h1>🇺🇸 미국 경기 국면 센싱 대시보드 <span style="font-size:12px;color:#6b7280">기준 {reg.get('as_of')}</span></h1>
-<div class="tabs">
-  <div class="tab-btn on" data-t="dash">① 대시보드</div>
-  <div class="tab-btn" data-t="ind">② 지표<span class="tlong">(선행·동행·후행)</span></div>
-  <div class="tab-btn" data-t="val">③ 검증<span class="tlong">(백테스트)</span></div>
-  <div class="tab-btn" data-t="ref">④ 참고<span class="tlong">(섹터·종목)</span></div>
-  <div class="tab-btn" data-t="doc">⑤ 설명</div>
-</div>
+<h1>🇺🇸 미국 경기 국면 센싱 대시보드 <span style="font-size:12px;color:#9ca3af">기준 {reg.get('as_of')}</span></h1>
+{_tab_buttons()}
+{_stale_banner(built)}
 
 <!-- ===== 탭1 대시보드 ===== -->
-<div class="tab on" id="dash">
+<div class="tab on" id="dash" role="tabpanel" aria-labelledby="t_dash">
 <div class="banner">
   <div><div class="meta">확정 국면</div><div class="rg">{reg.get('alloc_regime_kr')}</div><div class="meta">최신 신호: {reg.get('regime_kr')}(신뢰도 {reg.get('confidence')}) · {prov_badge}</div></div>
   <div class="stance"><div class="meta">백테스트와 같은 비중</div><div><b style="font-size:20px;color:#22c55e">주식 {equity_pct}%</b> · {stance_short}</div></div>
@@ -1126,31 +1201,31 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
 {_basis_panel(explain, reg)}
 {_regime_matrix(explain, reg)}
 
-<h3 style="margin-top:18px">핵심 지표 실측값 <span style="font-size:11px;color:#6b7280">— 위 판정의 입력 데이터 (Trading Economics, 사용자 지정 소스)</span></h3>
+<h3 style="margin-top:18px">핵심 지표 실측값 <span style="font-size:11px;color:#9ca3af">— 위 판정의 입력 데이터 (Trading Economics, 사용자 지정 소스)</span></h3>
 <p class="cap">위 판정 근거의 선행·후행 축을 움직이는 실제 현재값. <b>실업률(후행)</b>이 직전월·예측치 대비 연속 상승하면 침체 확정 신호, <b>ISM PMI(선행)</b>가 50 이상이면 제조업 확장 → 선행 DI를 끌어올림.</p>
 <div class="grid">{te_cards}</div>
 
 <h2>3축 확산지수 추이 (Diffusion Index)</h2>
 <p class="cap">배경색 = 그 시점 경기 국면, 선 = 선행·동행·후행 방향성(3개월 평활, +1 확장 / −1 수축). 세 선이 모두 +로 정렬→성장, 선행부터 −로 꺾임→둔화·침체.</p>
 <div>{legend}</div>
-<canvas id="diChart" height="95"></canvas>
+{_canvas("diChart", "선행·동행·후행 확산지수 추이와 국면 배경")}
 
 <h2>연도별 경기 국면 히트맵 (2000~)</h2>
-<p class="cap">한 칸 = 한 달의 확정 국면. 회복→성장→둔화→침체 순환을 한눈에.</p>
+<p class="cap">한 칸 = 그 달 말에 알 수 있던 지표로 판정한 확정 국면. 회복→성장→둔화→침체 순환을 한눈에.</p>
 <div>{legend}</div>{_heatmap(timeline, prov_tail)}
 {prov_note}
 
 </div>
 
 <!-- ===== 탭2 지표 ===== -->
-<div class="tab" id="ind">
+<div class="tab" id="ind" role="tabpanel" aria-labelledby="t_ind">
 <p class="prose">경기 국면은 <b>선행→동행→후행</b> 순으로 신호가 전이된다. 아래는 각 축의 참조 지표·현재값·<b>최근 10년</b> 추이와 의미. 우리 인터랙티브 차트와 ‘TE 원본 차트’ 모두 10년으로 정렬.</p>
 {_indicator_cards(indicators, eff_by_id)}
 <p class="note">각 지표 카드의 ‘TE 원본 차트’를 펼치면 Trading Economics 원본 이미지가 보입니다(전 {len(indicators)}개 지표 중 TE 페이지 있는 지표). t10y2y(금리차)는 TE 단일 차트가 없어 인터랙티브 차트만 제공.</p>
 </div>
 
 <!-- ===== 탭3 검증 ===== -->
-<div class="tab" id="val">
+<div class="tab" id="val" role="tabpanel" aria-labelledby="t_val">
 <h2>과거 성과 — 발표 당시 데이터 기준</h2>
 {_headline_perf(valid)}
 <h2>실행 가이드</h2>
@@ -1160,7 +1235,7 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
 </div>
 
 <!-- ===== 탭4 참고(섹터·종목) — 권고 비중과 무관 ===== -->
-<div class="tab" id="ref">
+<div class="tab" id="ref" role="tabpanel" aria-labelledby="t_ref">
 <h2>섹터·종목 참고 — {reg.get('alloc_regime_kr')} 국면</h2>
 <div class="card" style="border-color:#f59e0b;margin-bottom:16px"><p class="prose" style="margin:0"><b>매수 추천이 아닙니다.</b> 여기 나온 섹터와 종목은 권고 비중에 들어 있지 않고, 이 선별 방식은 수익이 검증되지 않았습니다. 섹터를 골라 담는 전략은 검증 탭의 백테스트에서 SPY보다 성과가 낮았습니다. 어느 산업이 강한지 살펴보는 용도로만 쓰세요.</p></div>
 <div class="card"><h4>이 국면에 유리하다고 보는 섹터 ETF (6개월 수익률순)</h4>{sector_bars}</div>
@@ -1172,7 +1247,7 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
 </div>
 
 <!-- ===== 탭5 설명 ===== -->
-<div class="tab" id="doc">
+<div class="tab" id="doc" role="tabpanel" aria-labelledby="t_doc">
 <h2>국면 센싱이란?</h2>
 <div class="prose">
 자본시장 가격(선행)이 거시경제 변화를 가장 먼저 반영하고, 실물 경제(동행)가 뒤따르며, 고용·임금(후행)이 마지막에 국면 전환을 확정한다. 이 <b>시차 구조</b>를 이용해 현재가 4국면 중 어디인지 판정한다.
@@ -1194,44 +1269,58 @@ figure{{margin:0}} figure img{{width:100%;border-radius:8px;border:1px solid #1f
 </div>
 
 <script>
-document.querySelectorAll('.tab-btn').forEach(b=>b.onclick=()=>{{
-  document.querySelectorAll('.tab-btn').forEach(x=>x.classList.remove('on'));
-  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
-  b.classList.add('on'); document.getElementById(b.dataset.t).classList.add('on');
+const tabs=[...document.querySelectorAll('.tab-btn')];
+const openTab=(b,focus)=>{{
+  tabs.forEach(x=>{{const on=x===b;x.classList.toggle('on',on);x.setAttribute('aria-selected',on);x.tabIndex=on?0:-1;
+    document.getElementById(x.dataset.t).classList.toggle('on',on);}});
+  // 숨겨진 탭의 차트는 크기가 0 이므로 열릴 때 다시 잰다
+  document.querySelectorAll('#'+b.dataset.t+' canvas').forEach(c=>window.Chart&&Chart.getChart(c)?.resize());
+  if(focus)b.focus();
+}};
+const fromHash=()=>openTab(tabs.find(b=>'#'+b.dataset.t===location.hash)||tabs[0]);
+tabs.forEach((b,i)=>{{
+  b.onclick=()=>{{openTab(b);history.replaceState(null,'','#'+b.dataset.t);}};
+  b.onkeydown=e=>{{const n={{ArrowRight:i+1,ArrowLeft:i-1,Home:0,End:tabs.length-1}}[e.key];
+    if(n===undefined)return;e.preventDefault();const t=tabs[(n+tabs.length)%tabs.length];openTab(t,true);history.replaceState(null,'','#'+t.dataset.t);}};
 }});
+addEventListener('hashchange',fromHash);fromHash();
+const st=document.getElementById('stale'),age=Math.floor((Date.now()-Date.parse(st.dataset.built))/864e5);
+if(age>=+st.dataset.days){{document.getElementById('staleDays').textContent=age;st.hidden=false;}}
 const TL={json.dumps(timeline)}, IND={json.dumps({i["id"]: i["series"] for i in indicators})}, BANDS={json.dumps(bands)};
 const LEN=TL.length;
+// 높이는 .chart 가 정하고, 점을 정확히 누르지 않아도 그 날짜 값을 모두 보여준다
+Chart.defaults.maintainAspectRatio=false;Chart.defaults.animation=false;Chart.defaults.interaction.mode='index';Chart.defaults.interaction.intersect=false;
 const sm=(arr,w=3)=>arr.map((_,i)=>{{let s=0,n=0;for(let j=Math.max(0,i-w+1);j<=i;j++){{if(arr[j]!=null){{s+=arr[j];n++;}}}}return n?s/n:null;}});
 // 국면 배경 밴드 플러그인
 const bandPlugin={{id:'bands',beforeDatasetsDraw(c){{const xs=c.scales.x,a=c.chartArea,ctx=c.ctx;BANDS.forEach(b=>{{
   const x1=xs.getPixelForValue(b.s);const x2=(b.e+1<LEN)?xs.getPixelForValue(b.e+1):a.right;
   ctx.save();ctx.fillStyle=b.color+'2e';ctx.fillRect(x1,a.top,x2-x1,a.bottom-a.top);ctx.restore();}});}}}};
-const lineOpt=()=>({{plugins:{{legend:{{display:false}}}},scales:{{x:{{ticks:{{color:'#6b7280',maxTicksLimit:6}},grid:{{display:false}}}},y:{{ticks:{{color:'#6b7280'}},grid:{{color:'#1f2937'}}}}}}}});
+const lineOpt=()=>({{plugins:{{legend:{{display:false}}}},scales:{{x:{{ticks:{{color:'#9ca3af',maxTicksLimit:6}},grid:{{display:false}}}},y:{{ticks:{{color:'#9ca3af'}},grid:{{color:'#1f2937'}}}}}}}});
 new Chart(diChart,{{type:'line',plugins:[bandPlugin],data:{{labels:TL.map(x=>x.d),datasets:[
  {{label:'선행',data:sm(TL.map(x=>x.L)),borderColor:'#60a5fa',borderWidth:2,pointRadius:0,tension:.35}},
  {{label:'동행',data:sm(TL.map(x=>x.C)),borderColor:'#4ade80',borderWidth:2,pointRadius:0,tension:.35}},
- {{label:'후행',data:sm(TL.map(x=>x.Lag)),borderColor:'#fbbf24',borderWidth:2,pointRadius:0,tension:.35}}]}},
- options:{{plugins:{{legend:{{labels:{{color:'#e5e7eb'}}}}}},scales:{{x:{{ticks:{{color:'#6b7280',maxTicksLimit:14}},grid:{{display:false}}}},y:{{ticks:{{color:'#6b7280',stepSize:0.5}},grid:{{color:'#1f293755'}},min:-1.1,max:1.1}}}}}}}});
+ {{label:'후행',data:sm(TL.map(x=>x.Lag)),borderColor:'#fbbf24',borderWidth:2,borderDash:[6,3],pointRadius:0,tension:.35}}]}},
+ options:{{plugins:{{legend:{{labels:{{color:'#e5e7eb'}}}}}},scales:{{x:{{ticks:{{color:'#9ca3af',maxTicksLimit:14}},grid:{{display:false}}}},y:{{ticks:{{color:'#9ca3af',stepSize:0.5}},grid:{{color:'#1f293755'}},min:-1.1,max:1.1}}}}}}}});
 for(const id in IND){{const el=document.getElementById('c_'+id);if(!el)continue;const d=IND[id];
  new Chart(el,{{type:'line',data:{{labels:d.map(x=>x[0]),datasets:[{{data:d.map(x=>x[1]),borderColor:'#60a5fa',borderWidth:1.3,pointRadius:0,tension:.2,fill:true,backgroundColor:'#60a5fa18'}}]}},options:lineOpt()}});}}
 const BT={json.dumps(bt_curves)};
 if(BT.dates&&document.getElementById('btChart')){{new Chart(btChart,{{type:'line',data:{{labels:BT.dates,datasets:[
   {{label:'SPY 단순보유',data:BT.benchmark,borderColor:'#22c55e',borderWidth:1.6,pointRadius:0,tension:.2}},
   {{label:'공격형 바스켓',data:BT.basket,borderColor:'#a855f7',borderWidth:2.4,pointRadius:0,tension:.2}},
-  {{label:'균형형 바스켓',data:BT.basket_bal,borderColor:'#3b82f6',borderWidth:1.6,pointRadius:0,tension:.2}},
-  {{label:'SPY 국면타이밍(순수방어)',data:BT.spy_timed,borderColor:'#6b7280',borderWidth:1.2,pointRadius:0,tension:.2}}]}},
-  options:{{plugins:{{legend:{{labels:{{color:'#e5e7eb'}}}}}},scales:{{x:{{ticks:{{color:'#6b7280',maxTicksLimit:12}},grid:{{display:false}}}},y:{{type:'logarithmic',ticks:{{color:'#6b7280'}},grid:{{color:'#1f293755'}}}}}}}}}});}}
+  {{label:'균형형 바스켓',data:BT.basket_bal,borderColor:'#22d3ee',borderDash:[2,3],borderWidth:1.6,pointRadius:0,tension:.2}},
+  {{label:'SPY 국면타이밍(순수방어)',data:BT.spy_timed,borderColor:'#9ca3af',borderWidth:1.2,pointRadius:0,tension:.2}}]}},
+  options:{{plugins:{{legend:{{labels:{{color:'#e5e7eb'}}}}}},scales:{{x:{{ticks:{{color:'#9ca3af',maxTicksLimit:12}},grid:{{display:false}}}},y:{{type:'logarithmic',ticks:{{color:'#9ca3af'}},grid:{{color:'#1f293755'}}}}}}}}}});}}
 const DCA={json.dumps(dca_curves)};
 if(DCA.dates&&document.getElementById('dcaChart')){{new Chart(dcaChart,{{type:'line',data:{{labels:DCA.dates,datasets:[
-  {{label:'총 납입액(원금)',data:DCA.paid,borderColor:'#6b7280',borderWidth:1.4,borderDash:[5,4],pointRadius:0}},
+  {{label:'총 납입액(원금)',data:DCA.paid,borderColor:'#9ca3af',borderWidth:1.4,borderDash:[5,4],pointRadius:0}},
   {{label:'QQQ 적립',data:DCA.qqq_bh,borderColor:'#f59e0b',borderWidth:2.2,pointRadius:0,tension:.2}},
-  {{label:'QQQ75/GLD25 적립',data:DCA.qqq_gld,borderColor:'#a855f7',borderWidth:2.4,pointRadius:0,tension:.2}},
+  {{label:'QQQ75/GLD25 적립',data:DCA.qqq_gld,borderColor:'#f472b6',borderWidth:2.4,pointRadius:0,tension:.2}},
   {{label:'SPY 적립',data:DCA.benchmark,borderColor:'#22c55e',borderWidth:1.6,pointRadius:0,tension:.2}},
-  {{label:'공격형 적립',data:DCA.basket,borderColor:'#6b7280',borderWidth:1.3,pointRadius:0,tension:.2}},
-  {{label:'균형형 적립',data:DCA.basket_bal,borderColor:'#475569',borderWidth:1.1,pointRadius:0,tension:.2}}]}},
-  options:{{plugins:{{legend:{{labels:{{color:'#e5e7eb'}}}}}},scales:{{x:{{ticks:{{color:'#6b7280',maxTicksLimit:12}},grid:{{display:false}}}},y:{{ticks:{{color:'#6b7280'}},grid:{{color:'#1f293755'}}}}}}}}}});}}
+  {{label:'공격형 적립',data:DCA.basket,borderColor:'#a855f7',borderWidth:2.4,pointRadius:0,tension:.2}},
+  {{label:'균형형 적립',data:DCA.basket_bal,borderColor:'#22d3ee',borderDash:[2,3],borderWidth:1.6,pointRadius:0,tension:.2}}]}},
+  options:{{plugins:{{legend:{{labels:{{color:'#e5e7eb'}}}}}},scales:{{x:{{ticks:{{color:'#9ca3af',maxTicksLimit:12}},grid:{{display:false}}}},y:{{ticks:{{color:'#9ca3af'}},grid:{{color:'#1f293755'}}}}}}}}}});}}
 </script>
-<footer style="margin-top:34px;padding:18px 0;border-top:1px solid #1f2937;color:#6b7280;font-size:12px;line-height:1.8">
+<footer style="margin-top:34px;padding:18px 0;border-top:1px solid #1f2937;color:#9ca3af;font-size:12px;line-height:1.8">
   ⚠ <b>교육·연구 목적입니다. 투자 권유가 아닙니다.</b> 모든 수치는 과거 백테스트이며 미래 수익을 보장하지 않습니다. 투자 판단과 그 결과의 책임은 전적으로 본인에게 있습니다.<br>
   데이터 출처: FRED(세인트루이스 연준) · Trading Economics · Yahoo Finance · Wikipedia(S&P500 구성). 방법론: NH투자증권 백찬규 센터장 4국면 로테이션 프레임 정량화.<br>
   기준일 {reg.get('as_of')} · 자동 갱신(월·주간).

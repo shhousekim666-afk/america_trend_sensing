@@ -5,8 +5,7 @@ F. 리스크관리: 국면별 베타 + SPY 10M MA 추세필터.
 G. 수익+방어 균형(사용자 지침): 순수 방어는 수익을 절반으로 깎는다 → '국면틸트' 변형.
    - 위험-on(회복/성장)은 고베타 QQQ로 갈아타 상승을 더 먹는다.
    - 추세필터를 '방어 국면에서만' 적용 → 좋은 국면엔 신호를 신뢰하고 풀투자(노출↑).
-   - 검증: CAGR 10.2%(vs buy-hold 11.1%) / MDD -36%(vs -51%) / Sharpe 0.74. 순수방어(6.2%)의 1.6배.
-룩어헤드 부분 방어: 국면·모멘텀 1개월 lag(vintage 는 별도 과제).
+룩어헤드 방어: 국면은 발표 시차를 적용한 월말 판정을 다음 달에 적용(vintage 는 pit.py).
 """
 
 import numpy as np
@@ -164,9 +163,23 @@ def _run(idx, rets, mom6, spym, regime_s, spy_off, pb, select_fn, filter_mode="a
         turns.append(turn); expo.append(sum(w.values()))
         r = sum(w.get(s, 0) * (rets.at[t, s] if pd.notna(rets.at[t, s]) else 0) for s in w)
         r += (1 - sum(w.values())) * CASH_MRET - turn * COST
-        eq *= (1 + r); prev_w = w
+        eq *= (1 + r)
+        # 다음 리밸런싱은 가격 변동으로 달라진 비중에서 목표로 되돌리는 거래
+        grown = {s: v * (1 + (rets.at[t, s] if pd.notna(rets.at[t, s]) else 0)) for s, v in w.items()}
+        total = sum(grown.values()) + 1 - sum(w.values())
+        prev_w = {s: v / total for s, v in grown.items()}
         curve.append((t, eq))
     return curve, turns, expo
+
+
+def _average_weights(idx, regime_s, basket) -> dict:
+    """국면 전환 전략이 실제로 들고 있던 비중의 기간 평균 — 바꾸지 않았을 때와 비교하는 기준."""
+    regs = [regime_s.get(idx[k - 1]) for k in range(11, len(idx))]
+    out: dict[str, float] = {}
+    for r in regs:
+        for s, w in basket.get(r if isinstance(r, str) and r in basket else "transition", {}).items():
+            out[s] = out.get(s, 0.0) + w / 100 / len(regs)
+    return out
 
 
 def _stats(curve, label, key, rf_m=None):
@@ -324,13 +337,20 @@ def backtest_strategy(start="2006-01-01", hist=None) -> dict:
         curves[key] = [round(v, 3) for _, v in curve]
         raw_curves[key] = curve
 
+    # 고정 비중 비교: 공격형의 평균 비중을 기간 내내 유지(비용·리밸런싱 방식 동일)
+    avg = _average_weights(rets.index[max(rets.index.get_loc(idx[0]) - 11, 0):], regime_s, _BASKET)
+    safe = set(uni.get("safe_assets", []))
+    fcurve, _, _ = _run(idx, rets, mom6, spym, regime_s, spy_off, pb, lambda *a: avg, "none", False)
+    fixed = _stats(fcurve, "평균 비중 고정", "fixed_mix", rf_m)
+    fixed["equity_pct"] = round(100 * sum(w for s, w in avg.items() if s not in safe))
+
     best = max(variants, key=lambda v: v["sharpe"])
     return {
         "period": f"{bench[0][0].date()} ~ {bench[-1][0].date()}",
         "benchmark": benchmark, "variants": variants, "best": best["key"],
         "params": {"cost_oneway": COST, "trend_filter": "SPY 10M MA", "risk_beta": RISK,
                    "risk_free": "DB:FRED DGS3MO" if rf_m is not None else "0% (DGS3MO 미수집)"},
-        "curves": curves,
+        "curves": curves, "fixed_mix": fixed,
         "analysis": _period_analysis(raw_curves, rf_m, idx),
         "stress": _stress_analysis(uni),
         "dca": _build_dca(raw_curves, rets, idx, regime_s,

@@ -71,7 +71,7 @@ def test_dca_message_follows_numbers_and_prefers_pit():
     worse = _dca_card({"strategy": rev, "pit": {"pit_dca": {"rows": _rows(3.5)}}})
     assert "SPY를 꾸준히 사는 쪽이" in worse and "3.5배" in worse and "9.0배" not in worse
     better = _dca_card({"strategy": rev, "pit": {"error": "키 없음"}})
-    assert "비중을 바꾼 쪽이" in better and "낙관적" in better
+    assert "비중을 바꾼 쪽이" in better and "나중에 수정된 데이터" in better
 
 
 def test_rolling_counts_wins_against_spy():

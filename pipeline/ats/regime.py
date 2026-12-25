@@ -6,6 +6,7 @@
 
 import json
 import math
+from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -96,55 +97,40 @@ def _direction(s: pd.Series, transform: str) -> pd.Series:
     return np.sign(d)
 
 
-def classify_history(monthly: dict | None = None) -> pd.DataFrame:
-    """월별 국면 타임라인. index=월말, cols=[L,C,Lag,regime,confidence,provisional]."""
-    cfg = load_indicators()
-    inds = cfg["indicators"]
-    if monthly is None:  # 기본: DB 최신(개정) 데이터. PIT는 발표시점 monthly 를 주입.
-        with SessionLocal() as session:
-            monthly = _load_monthly(session)
+def as_known(eff: pd.Series, lag: int, last: pd.Timestamp) -> pd.Series:
+    """관측월 기준 기여 → '알려진 달' 기준. 시차보다 일찍 나온 값은 이미 알려졌으므로 last 로 당긴다."""
+    eff = eff.dropna()
+    known = [min(d + pd.offsets.MonthEnd(lag), last) if lag else d for d in eff.index]
+    out = pd.Series(eff.values, index=pd.DatetimeIndex(known), dtype=float)
+    return out[~out.index.duplicated(keep="last")]
 
-    # 지표별 경기 기여(invert + 레벨 게이트 적용)
-    dir_signed: dict[str, tuple[pd.Series, str, float]] = {}
-    for ind in inds:
-        sid = ind["id"]
-        if ind.get("axis") not in AXES:  # trigger 등 비-DI 지표는 확산지수에서 제외(수집만)
-            continue
-        if sid not in monthly:
-            continue
-        eff = _contribution(monthly[sid], ind)
-        dir_signed[sid] = (eff, ind["axis"], ind.get("weight", 1.0))
 
-    if not dir_signed:
+def timeline(effs: dict[str, pd.Series], inds: list[dict], last: pd.Timestamp) -> pd.DataFrame:
+    """지표별 기여(알려진 달 기준) → 월말마다 그때 알려진 최신 방향으로 판정한 타임라인.
+
+    그 달에 새 값이 없는 지표(미발표·분기 GDP)는 직전 방향을 유지한다 — 화면의 최신 신호와 같은 규칙."""
+    effs = {k: s for k, s in effs.items() if not s.empty}
+    if not effs:
         return pd.DataFrame()
-
-    full_idx = pd.DatetimeIndex(sorted(set().union(*[s.index for s, _, _ in dir_signed.values()])))
-
-    # 축별 확산지수(가중 평균 부호)
-    axis_di = {ax: pd.Series(0.0, index=full_idx) for ax in AXES}
-    axis_w = {ax: pd.Series(0.0, index=full_idx) for ax in AXES}
-    for sid, (sign, ax, w) in dir_signed.items():
-        s = sign.reindex(full_idx)
-        mask = s.notna()
-        axis_di[ax] = axis_di[ax].add((s.fillna(0) * w).where(mask, 0), fill_value=0)
-        axis_w[ax] = axis_w[ax].add(pd.Series(np.where(mask, w, 0.0), index=full_idx), fill_value=0)
-
-    di = {}
-    for ax in AXES:
-        di[ax] = (axis_di[ax] / axis_w[ax].replace(0, np.nan))
-
-    df = pd.DataFrame({"L": di["leading"], "C": di["coincident"], "Lag": di["lagging"]})
-    df = df.dropna(how="all")
+    idx = pd.date_range(min(s.index[0] for s in effs.values()), last, freq="ME")
+    num = pd.DataFrame(0.0, index=idx, columns=AXES)
+    den = num.copy()
+    for ind in inds:
+        if ind["id"] not in effs:
+            continue
+        s, w = effs[ind["id"]].reindex(idx).ffill(), ind.get("weight", 1.0)
+        num[ind["axis"]] += s.fillna(0) * w
+        den[ind["axis"]] += s.notna() * w
+    di = num / den.replace(0, np.nan)
+    df = di.rename(columns={"leading": "L", "coincident": "C", "lagging": "Lag"}).dropna(how="all")
 
     regimes, confs = [], []
-    for _, row in df.iterrows():
-        if row[["L", "C", "Lag"]].isna().any():
+    for row in df.itertuples():
+        if pd.isna([row.L, row.C, row.Lag]).any():
             regimes.append(np.nan); confs.append(np.nan); continue
-        r, c, _, _ = _match(row["L"], row["C"], row["Lag"])  # 연속 DI + softmax
+        r, c, _, _ = _match(row.L, row.C, row.Lag)  # 연속 DI + softmax
         regimes.append(r); confs.append(c)
-
-    df["regime"] = regimes
-    df["confidence"] = confs
+    df["regime"], df["confidence"] = regimes, confs
     # 지속성 필터(§2.4): 새 국면이 N개월 연속 유지돼야 확정 전이 → 휘프소 방어
     df["regime_s"] = _smooth(regimes, n=3)
     reg = df["regime"]
@@ -152,35 +138,40 @@ def classify_history(monthly: dict | None = None) -> pd.DataFrame:
     return df.round(2)
 
 
-def provisional_tail() -> list[dict]:
-    """확정 월 이후 '진행 중' 월의 잠정 국면(선행 나우캐스트).
+def di_indicators() -> list[dict]:
+    """확산지수에 들어가는 지표(trigger·reference 제외)."""
+    return [i for i in load_indicators()["indicators"] if i.get("axis") in AXES]
 
-    동행·후행 월간(고용·생산·물가)이 아직 미발표라 확정 불가한 최신 월들에 대해,
-    선행축(주가·금리·심리)은 이미 값이 있으므로 → 동행·후행을 마지막 확정월 값으로
-    carry-forward 후 4국면 매칭. 히트맵에 '잠정'으로만 표기(확정과 구분).
-    """
-    df = classify_history()
-    if df.empty:
+
+def classify_history(monthly: dict | None = None) -> pd.DataFrame:
+    """월말별 국면 타임라인. index=판정 월말, cols=[L,C,Lag,regime,confidence,regime_s,provisional].
+
+    각 월말에는 발표 시차를 적용해 그때 알 수 있던 관측월까지만 쓴다(값 자체는 최신 개정치).
+    마지막 행은 진행 중인 달이며 화면의 최신 신호(explain_current)와 같다."""
+    if monthly is None:
+        with SessionLocal() as session:
+            monthly = _load_monthly(session)
+    inds = [i for i in di_indicators() if i["id"] in monthly]
+    if not inds:
+        return pd.DataFrame()
+    last = max(monthly[i["id"]].index[-1] for i in inds)
+    effs = {i["id"]: as_known(_contribution(monthly[i["id"]], i), i.get("pub_lag_months", 0), last) for i in inds}
+    return timeline(effs, inds, last)
+
+
+def completed(hist: pd.DataFrame, today: date | None = None) -> pd.DataFrame:
+    """월말이 지난 판정만. 진행 중인 달은 확정 개월 수에 넣지 않는다."""
+    hist = hist.dropna(subset=["regime"]) if not hist.empty else hist
+    return hist[hist.index < pd.Timestamp(today or date.today())] if not hist.empty else hist
+
+
+def provisional_tail() -> list[dict]:
+    """진행 중인 달의 잠정 국면. 히트맵에 '잠정'으로만 표기(확정과 구분)."""
+    hist = classify_history()
+    if hist.empty:
         return []
-    conf = df.dropna(subset=["regime"])
-    if conf.empty:
-        return []
-    last_idx = conf.index[-1]
-    last = conf.iloc[-1]
-    tail = df[df.index > last_idx]
-    out = []
-    for idx, row in tail.iterrows():
-        L = row["L"]
-        if pd.isna(L):  # 선행조차 없으면 나우캐스트 불가
-            continue
-        C = row["C"] if not pd.isna(row["C"]) else last["C"]
-        Lag = row["Lag"] if not pd.isna(row["Lag"]) else last["Lag"]
-        r, c, _, _ = _match(float(L), float(C), float(Lag))
-        out.append({"d": idx.date().isoformat(), "regime": r,
-                    "confidence": round(float(c), 2),
-                    "L": round(float(L), 2),
-                    "C_carry": bool(pd.isna(row["C"])), "Lag_carry": bool(pd.isna(row["Lag"]))})
-    return out
+    tail = hist.dropna(subset=["regime"]).iloc[len(completed(hist)):]
+    return [{"d": d.date().isoformat(), "regime": r["regime"], "L": float(r["L"])} for d, r in tail.iterrows()]
 
 
 def _smooth(regimes: list, n: int = 3, n_fast: int = 2, fast=("recession",)) -> list:
@@ -267,7 +258,7 @@ def current_regime() -> dict:
     ex = explain_current()
     if not ex:
         return {"error": "데이터 없음 — 먼저 수집(collect) 실행"}
-    hist = classify_history().dropna(subset=["regime"])
+    hist = completed(classify_history())
     last = hist.iloc[-1] if not hist.empty else None
     with SessionLocal() as session:
         trig = _recession_trigger(session)
@@ -288,7 +279,7 @@ def persist_history() -> int:
     """국면 타임라인을 regime_snapshot 테이블에 저장(상위 API/대시보드용)."""
     from sqlalchemy import delete
     from .models import RegimeSnapshot
-    hist = classify_history().dropna(subset=["regime"])
+    hist = completed(classify_history())
     if hist.empty:
         return 0
     with SessionLocal() as session:
@@ -305,11 +296,12 @@ def persist_history() -> int:
     return len(hist)
 
 
-def explain_current() -> dict:
+def explain_current(monthly: dict | None = None) -> dict:
     """현재 국면 판정 근거: 지표별 방향 → 축 확산지수 → 4국면 거리매칭."""
     cfg = load_indicators()
-    with SessionLocal() as session:
-        monthly = _load_monthly(session)
+    if monthly is None:
+        with SessionLocal() as session:
+            monthly = _load_monthly(session)
     if not monthly:
         return {}
 

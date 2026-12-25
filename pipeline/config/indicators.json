@@ -1,5 +1,5 @@
 {
-  "_comment": "경기 국면 판정용 지표 정의. axis=선행/동행/후행, core=영상 6대 핵심 여부, invert=상승이 경기수축 의미(부호 반전), weight=축 내 가중치. 지침 §1.5.1 / §2.1 근거.",
+  "_comment": "pub_lag_months=관측월 값이 처음 알려지는 월말까지의 개월 수(ALFRED 발표 이력으로 확인). 경기 국면 판정용 지표 정의. axis=선행/동행/후행, core=영상 6대 핵심 여부, invert=상승이 경기수축 의미(부호 반전), weight=축 내 가중치. 지침 §1.5.1 / §2.1 근거.",
   "start_date": "2000-01-01",
   "indicators": [
     {
@@ -18,6 +18,7 @@
     {
       "id": "new_orders",
       "name": "제조업 신규주문(총 공장주문)",
+      "pub_lag_months": 2,
       "axis": "leading",
       "source": "fred",
       "series_id": "AMTMNO",
@@ -31,6 +32,7 @@
     {
       "id": "umcsent",
       "name": "미시간대 소비자심리지수",
+      "pub_lag_months": 1,
       "axis": "leading",
       "source": "fred",
       "series_id": "UMCSENT",
@@ -91,6 +93,7 @@
     {
       "id": "indpro",
       "name": "산업생산지수",
+      "pub_lag_months": 1,
       "axis": "coincident",
       "source": "fred",
       "series_id": "INDPRO",
@@ -105,6 +108,7 @@
     {
       "id": "retail_sales",
       "name": "소매판매(Advance)",
+      "pub_lag_months": 1,
       "axis": "coincident",
       "source": "fred",
       "series_id": "RSAFS",
@@ -118,6 +122,7 @@
     {
       "id": "tcu",
       "name": "설비가동률",
+      "pub_lag_months": 1,
       "axis": "coincident",
       "source": "fred",
       "series_id": "TCU",
@@ -132,6 +137,7 @@
     {
       "id": "payems",
       "name": "비농업 고용자수",
+      "pub_lag_months": 1,
       "axis": "coincident",
       "source": "fred",
       "series_id": "PAYEMS",
@@ -144,6 +150,7 @@
     {
       "id": "gdp",
       "name": "실질 GDP",
+      "pub_lag_months": 3,
       "axis": "lagging",
       "source": "fred",
       "series_id": "GDPC1",
@@ -156,6 +163,7 @@
     {
       "id": "unrate",
       "name": "실업률",
+      "pub_lag_months": 1,
       "axis": "lagging",
       "source": "fred",
       "series_id": "UNRATE",
@@ -172,6 +180,7 @@
     {
       "id": "cpi",
       "name": "소비자물가(CPI)",
+      "pub_lag_months": 1,
       "axis": "lagging",
       "source": "fred",
       "series_id": "CPIAUCSL",
@@ -184,6 +193,7 @@
     {
       "id": "wages",
       "name": "시간당 평균임금(최후행, 참고용)",
+      "pub_lag_months": 1,
       "axis": "lagging",
       "source": "fred",
       "series_id": "CES0500000003",
